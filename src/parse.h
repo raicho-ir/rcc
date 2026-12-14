@@ -102,4 +102,8 @@ int new_label_id(void);
 Node *parse_builtin(Tok *name_tok);
 bool is_builtin_name(Tok *t);
 Node *stmt_expr(Loc loc);
+Node *declaration_stmt(void);
+Node *primary_string(void);
+Node *primary(void);
+void resolve_gotos(void);
 #endif

@@ -230,6 +230,11 @@ int64_t const_eval2(Node *n, Obj **label, const char **strlit, int *slen);
 double const_double(Node *n);
 bool is_const_expr(Node *n);
 
+/* builtin function ids (N_BUILTIN) */
+enum { BI_UNREACHABLE = 1, BI_TRAP, BI_BSWAP16, BI_BSWAP32, BI_BSWAP64, BI_CLZ, BI_CTZ, BI_POPCOUNT, BI_FFS,
+       BI_FABS, BI_SQRT, BI_FLOOR, BI_CEIL, BI_TRUNC, BI_ADD_OVF, BI_SUB_OVF, BI_MUL_OVF, BI_PREFETCH,
+       BI_RINT, BI_COPYSIGN };
+
 /* codegen */
 typedef struct rch_module rch_module;
 rch_module *codegen_unit(const char *src_name, bool debug);

@@ -1,0 +1,235 @@
+/* stmt.c - statements */
+#include "parse.h"
+
+static Node *brk_target, *cont_target;
+static Vec fn_gotos, fn_labels;
+
+static Node *stmt(void);
+
+static Node *expr_stmt_node(Node *e, Loc loc) { Node *n = new_node(N_EXPR, loc); n->lhs = e; return n; }
+
+static Node *cond_of(Loc loc) {
+  Node *c;
+  expect_p('(');
+  c = rvalue(expr());
+  expect_p(')');
+  if (!is_scalar(unqual(c->ty))) error_at(loc, "controlling expression must have scalar type");
+  return c;
+}
+
+Node *compound_stmt(void) {
+  Node *n = new_node(N_BLOCK, tok->loc);
+  Node head = {0}, *cur = &head;
+  expect_p('{');
+  enter_scope();
+  while (!at_p('}') && tok->k != T_EOF) {
+    Node *s;
+    Tok *start = tok;
+    if (at_kw("_Static_assert")) {
+      Loc l = tok->loc;
+      int64_t v;
+      adv(); expect_p('('); v = const_expr();
+      if (at_p(',')) { adv(); if (tok->k == T_STR) adv(); }
+      expect_p(')'); expect_p(';');
+      if (!v) error_at(l, "static assertion failed");
+      continue;
+    }
+    if (is_typename(tok) && !(tok->next && is_p(tok->next, ':'))) s = declaration_stmt();
+    else s = stmt();
+    if (tok == start) { error_at(tok->loc, "unexpected '%.*s'", tok->len, tok->s); adv(); }
+    cur->next = s;
+    while (cur->next) cur = cur->next;
+  }
+  expect_p('}');
+  leave_scope();
+  n->body = head.next;
+  return n;
+}
+
+static Node *find_label_node(const char *name) {
+  int i;
+  for (i = 0; i < fn_labels.n; i++) { Node *l = fn_labels.d[i]; if (!strcmp(l->str, name)) return l; }
+  return NULL;
+}
+
+void resolve_gotos(void) {
+  int i;
+  for (i = 0; i < fn_gotos.n; i++) {
+    Node *g = fn_gotos.d[i];
+    Node *l = find_label_node(g->str);
+    if (!l) error_at(g->loc, "use of undeclared label '%s'", g->str);
+    g->target = l;
+  }
+  fn_gotos.n = 0;
+  fn_labels.n = 0;
+}
+
+static Node *stmt(void) {
+  Loc loc = tok->loc;
+  Node *n;
+  if (at_kw("return")) {
+    adv();
+    n = new_node(N_RETURN, loc);
+    if (at_p(';')) { adv(); if (cur_fn && unqual(unqual(cur_fn->ty)->base)->k != TY_VOID) warn_at(loc, "non-void function should return a value"); return n; }
+    {
+      Node *e = expr();
+      Type *rt = cur_fn ? unqual(cur_fn->ty)->base : ty_int;
+      expect_p(';');
+      if (unqual(rt)->k == TY_VOID) { n->lhs = e; return n; }
+      if (is_aggregate(unqual(rt))) {
+        if (!same_type(unqual(rt), unqual(e->ty))) error_at(loc, "incompatible return type");
+        n->lhs = e;
+      } else {
+        e = rvalue(e);
+        if (unqual(rt)->k == TY_BOOL) n->lhs = new_cast(e, ty_bool);
+        else n->lhs = new_cast(e, rt);
+      }
+      return n;
+    }
+  }
+  if (at_kw("if")) {
+    adv();
+    n = new_node(N_IF, loc);
+    n->cond = cond_of(loc);
+    n->then = stmt();
+    if (eat_kw("else")) n->els = stmt();
+    return n;
+  }
+  if (at_kw("switch")) {
+    Node *sv = cur_switch, *sb = brk_target;
+    Node *c;
+    adv();
+    n = new_node(N_SWITCH, loc);
+    expect_p('(');
+    c = rvalue(expr());
+    expect_p(')');
+    if (!is_integer(unqual(c->ty))) error_at(loc, "switch quantity is not an integer");
+    n->cond = new_cast(c, is_integer(unqual(c->ty)) ? int_promote(c->ty) : ty_int);
+    n->ty = n->cond->ty;
+    cur_switch = n;
+    brk_target = n;
+    n->then = stmt();
+    cur_switch = sv;
+    brk_target = sb;
+    return n;
+  }
+  if (at_kw("case")) {
+    Node *c = new_node(N_CASE, loc);
+    adv();
+    c->ival = const_expr();
+    c->ival2 = c->ival;
+    if (at_p(P_ELLIPSIS)) { adv(); c->ival2 = (long)const_expr(); }
+    expect_p(':');
+    if (!cur_switch) { error_at(loc, "'case' outside of a switch"); }
+    else {
+      int i;
+      c->ival = (int64_t)(cur_switch->ty && unqual(cur_switch->ty)->size == 4 ? (unqual(cur_switch->ty)->is_unsigned ? (int64_t)(uint32_t)c->ival : (int64_t)(int32_t)c->ival) : c->ival);
+      for (i = 0; i < cur_switch->cases.n; i++) { Node *o = cur_switch->cases.d[i]; if (o->ival == c->ival && o->ival2 == c->ival2) error_at(loc, "duplicate case value"); }
+      c->id = new_label_id();
+      VPUSH(cur_switch->cases, c);
+    }
+    c->lhs = stmt();
+    return c;
+  }
+  if (at_kw("default")) {
+    Node *c = new_node(N_DEFAULT, loc);
+    adv();
+    expect_p(':');
+    if (!cur_switch) error_at(loc, "'default' outside of a switch");
+    else { if (cur_switch->default_case) error_at(loc, "multiple default labels"); c->id = new_label_id(); cur_switch->default_case = c; }
+    c->lhs = stmt();
+    return c;
+  }
+  if (at_kw("for")) {
+    Node *sb = brk_target, *sc = cont_target;
+    adv();
+    n = new_node(N_FOR, loc);
+    expect_p('(');
+    enter_scope();
+    brk_target = cont_target = n;
+    if (is_typename(tok)) n->init = declaration_stmt();
+    else { if (!at_p(';')) n->init = expr_stmt_node(expr(), loc); expect_p(';'); }
+    if (!at_p(';')) { n->cond = rvalue(expr()); }
+    expect_p(';');
+    if (!at_p(')')) n->inc = expr();
+    expect_p(')');
+    n->then = stmt();
+    leave_scope();
+    brk_target = sb; cont_target = sc;
+    return n;
+  }
+  if (at_kw("while")) {
+    Node *sb = brk_target, *sc = cont_target;
+    adv();
+    n = new_node(N_FOR, loc);
+    n->cond = cond_of(loc);
+    brk_target = cont_target = n;
+    n->then = stmt();
+    brk_target = sb; cont_target = sc;
+    return n;
+  }
+  if (at_kw("do")) {
+    Node *sb = brk_target, *sc = cont_target;
+    adv();
+    n = new_node(N_DO, loc);
+    brk_target = cont_target = n;
+    n->then = stmt();
+    brk_target = sb; cont_target = sc;
+    if (!eat_kw("while")) error_at(tok->loc, "expected 'while' after do body");
+    n->cond = cond_of(loc);
+    expect_p(';');
+    return n;
+  }
+  if (at_kw("break")) {
+    adv(); expect_p(';');
+    n = new_node(N_BREAK, loc);
+    if (!brk_target) error_at(loc, "'break' outside of a loop or switch");
+    n->target = brk_target;
+    return n;
+  }
+  if (at_kw("continue")) {
+    adv(); expect_p(';');
+    n = new_node(N_CONT, loc);
+    if (!cont_target) error_at(loc, "'continue' outside of a loop");
+    n->target = cont_target;
+    return n;
+  }
+  if (at_kw("goto")) {
+    adv();
+    n = new_node(N_GOTO, loc);
+    if (tok->k != T_ID) { error_at(tok->loc, "expected label name"); expect_p(';'); return n; }
+    n->str = tok_str(tok);
+    adv();
+    expect_p(';');
+    VPUSH(fn_gotos, n);
+    return n;
+  }
+  if (tok->k == T_ID && !is_keyword_str(tok) && tok->next && is_p(tok->next, ':') && !(tok->next->next && is_p(tok->next->next, ':'))) {
+    n = new_node(N_LABEL, loc);
+    n->str = tok_str(tok);
+    adv(); adv();
+    if (find_label_node(n->str)) error_at(loc, "redefinition of label '%s'", n->str);
+    n->id = new_label_id();
+    VPUSH(fn_labels, n);
+    if (at_p('}')) { n->lhs = new_node(N_NOP, loc); return n; }
+    n->lhs = stmt();
+    return n;
+  }
+  if (at_p('{')) return compound_stmt();
+  if (at_p(';')) { adv(); return new_node(N_NOP, loc); }
+  if (at_kw("__asm__") || at_kw("asm") || at_kw("__asm")) {
+    /* inline assembly is not supported in C source yet: skip the statement */
+    int d = 0;
+    warn_at(loc, "inline assembly is ignored");
+    adv();
+    while (at_kw("volatile") || at_kw("__volatile__") || at_kw("goto") || at_kw("inline")) adv();
+    do { if (at_p('(')) d++; else if (at_p(')')) d--; adv(); } while (d > 0 && tok->k != T_EOF);
+    expect_p(';');
+    return new_node(N_NOP, loc);
+  }
+  {
+    Node *e = expr();
+    expect_p(';');
+    return expr_stmt_node(e, loc);
+  }
+}
