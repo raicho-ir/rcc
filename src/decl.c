@@ -677,8 +677,8 @@ static void skip_excess(void) {
 
 static void init2(Initializer *in);
 static void designation(Initializer *in);
-static void array_init2(Initializer *in, int i);
-static void struct_init2(Initializer *in, Member *mem, int midx);
+static void array_init2(Initializer *in, int i, bool first);
+static void struct_init2(Initializer *in, Member *mem, int midx, bool first);
 
 static void grow_array(Initializer *in, int n) {
   if (in->nchildren >= n) return;
@@ -774,7 +774,7 @@ static void array_init1(Initializer *in) {
     else skip_excess();
   }
 }
-static void array_init2(Initializer *in, int i) {
+static void array_init2(Initializer *in, int i, bool first) {
   if (in->flex) {
     int len = count_array_elements(in->ty);
     Initializer *n = new_init(array_of(unqual(in->ty)->base, len), false);
@@ -782,7 +782,8 @@ static void array_init2(Initializer *in, int i) {
   }
   for (; i < in->nchildren && !is_end(); i++) {
     Tok *start = tok;
-    if (i > 0) expect_p(',');
+    if (!first) expect_p(',');
+    first = false;
     if (at_p('[') || at_p('.')) { tok = start; return; }
     init2(in->children[i]);
   }
@@ -829,8 +830,7 @@ static void struct_init1(Initializer *in) {
   }
 }
 
-static void struct_init2(Initializer *in, Member *mem, int midx) {
-  bool first = true;
+static void struct_init2(Initializer *in, Member *mem, int midx, bool first) {
   Member *m;
   int i = midx;
   for (m = mem; m && !is_end(); m = m->next, i++) {
@@ -877,7 +877,7 @@ static void designation(Initializer *in) {
     if (in->flex || (t->len < 0)) { grow_array(in, i + 1); }
     if (i < 0 || i >= in->nchildren) { error_at(tok->loc, "array designator index out of range"); skip_excess(); return; }
     designation(in->children[i]);
-    array_init2(in, i + 1);
+    array_init2(in, i + 1, false);
     return;
   }
   if (at_p('.') && t->k == TY_STRUCT) {
@@ -886,7 +886,7 @@ static void designation(Initializer *in) {
     if (!mem) { skip_excess(); return; }
     designation(in->children[idx]);
     in->expr = NULL;
-    struct_init2(in, mem->next, idx + 1);
+    struct_init2(in, mem->next, idx + 1, false);
     return;
   }
   if (at_p('.') && t->k == TY_UNION) {
@@ -920,7 +920,7 @@ static void init2(Initializer *in) {
       string_init(in, s);
       return;
     }
-    if (at_p('{')) array_init1(in); else array_init2(in, 0);
+    if (at_p('{')) array_init1(in); else array_init2(in, 0, true);
     return;
   }
   if (t->k == TY_STRUCT) {
@@ -931,7 +931,7 @@ static void init2(Initializer *in) {
       if (is_aggregate(unqual(e->ty)) && same_type(unqual(e->ty), t)) { in->expr = e; return; }
       tok = save;
     }
-    struct_init2(in, t->members, 0);
+    struct_init2(in, t->members, 0, true);
     return;
   }
   if (t->k == TY_UNION) {
