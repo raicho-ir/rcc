@@ -1,0 +1,105 @@
+/* parse.h - parser internals shared by decl.c, expr.c and stmt.c */
+#ifndef PARSE_H
+#define PARSE_H
+#include "rcc.h"
+
+extern Tok *tok;
+#define P(c) ((int)(c))
+
+static inline void adv(void) { if (tok->k != T_EOF) tok = tok->next; }
+bool is_p(Tok *t, int p);
+bool is_kw(Tok *t, const char *s);       /* identifier or keyword spelled s */
+bool at_p(int p);                         /* current token is punctuator p */
+bool at_kw(const char *s);
+bool eat_p(int p);
+bool eat_kw(const char *s);
+void expect_p(int p);
+Tok *peek(int n);
+bool is_keyword_str(Tok *t);
+_Noreturn void parse_fail(void);
+
+/* nodes */
+Node *new_node(NodeKind k, Loc loc);
+Node *new_num(int64_t v, Type *ty, Loc loc);
+Node *new_long(int64_t v, Loc loc);
+Node *new_cast(Node *e, Type *to);
+Node *new_var_node(Obj *v, Loc loc);
+Node *rvalue(Node *n);
+Node *new_add(Node *l, Node *r, Loc loc);
+Node *new_sub(Node *l, Node *r, Loc loc);
+Node *new_binary(BinOp op, Node *l, Node *r, Loc loc);
+Node *new_assign(Node *l, Node *r, Loc loc);
+bool is_lvalue(Node *n);
+bool is_null_ptr_const(Node *n);
+
+/* expressions */
+Node *expr(void);
+Node *assign_expr(void);
+Node *cond_expr(void);
+Node *cast_expr(void);
+Node *unary_expr(void);
+int64_t const_expr(void);
+Type *type_name(void);
+bool is_typename(Tok *t);
+
+/* declarations */
+typedef struct VarAttr {
+  bool is_typedef, is_static, is_extern, is_inline, is_tls, is_noreturn, is_weak, is_register;
+  int align;
+  const char *section;
+  const char *asm_name;
+  bool packed;
+} VarAttr;
+Type *declspec(VarAttr *attr);
+Type *declarator(Type *base, const char **name, Loc *nloc);
+Type *abstract_declarator(Type *base);
+void skip_attributes(VarAttr *attr);
+Node *compound_stmt(void);
+Obj *new_lvar(const char *name, Type *ty, Loc loc);
+Obj *new_anon_gvar(Type *ty, Loc loc);
+Obj *new_string_obj(const char *data, int len, Type *ty, Loc loc);
+
+/* scopes */
+typedef struct Sym Sym;
+struct Sym {
+  Sym *next;
+  const char *name;
+  int ns;                 /* 0 ordinary, 1 tag */
+  int depth;
+  Obj *var;
+  Type *tydef;
+  Type *enum_ty;
+  int64_t enum_val;
+  bool is_enum_const;
+  Type *tag_ty;
+};
+Sym *find_sym(const char *name, int ns);
+Sym *find_sym_cur(const char *name, int ns);
+Sym *push_sym(const char *name, int ns);
+void enter_scope(void);
+void leave_scope(void);
+extern int scope_depth;
+
+/* initializers */
+typedef struct Initializer Initializer;
+struct Initializer {
+  Type *ty;
+  Initializer **children;
+  int nchildren;
+  Node *expr;
+  Member *mem;            /* union: which member is initialised */
+  bool flex;
+};
+Initializer *parse_initializer(Type **tyref, bool is_static);
+Node *local_init(Obj *var, Initializer *init, Loc loc);
+void global_init(Obj *var, Initializer *init);
+
+extern Obj *cur_fn;
+extern Node *cur_switch;
+extern Vec labels_used;
+int new_label_id(void);
+
+Node *parse_builtin(Tok *name_tok);
+bool is_builtin_name(Tok *t);
+Node *stmt_expr(Loc loc);
+#endif
