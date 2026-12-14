@@ -27,7 +27,7 @@ $(B)/rcc: $(OBJ) $(LIB)
 	$(CC) $(OBJ) $(LIB) -lm -o $@
 
 check: $(B)/rcc
-	sh tests/run.sh
+	sh tests/c/run.sh
 
 clean:
 	rm -rf $(B)
