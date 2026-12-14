@@ -1,0 +1,828 @@
+/* gen.c - AST -> Raicho IR */
+#include "parse.h"
+#include "raicho.h"
+
+static rch_module *M;
+static rch_func *F;
+static rch_builder *B;
+static rch_block *BLK;
+static Obj *FN;
+static bool dbg;
+static const char *src_name;
+static Loc cur_loc;
+
+typedef struct Loop { rch_block *brk, *cont; } Loop;
+
+/* ----------------------------------------------------------- helpers */
+static rch_type rtype(Type *t) {
+  t = unqual(t);
+  switch (t->k) {
+    case TY_VOID: return RCH_VOID;
+    case TY_BOOL: case TY_CHAR: return RCH_I8;
+    case TY_SHORT: return RCH_I16;
+    case TY_INT: case TY_ENUM: return RCH_I32;
+    case TY_LONG: return t->size == 8 ? RCH_I64 : RCH_I32;
+    case TY_LLONG: return RCH_I64;
+    case TY_FLOAT: return RCH_F32;
+    case TY_DOUBLE: case TY_LDOUBLE: return RCH_F64;
+    default: return RCH_PTR;
+  }
+}
+static bool is_agg_or_arr(Type *t) { t = unqual(t); return is_aggregate(t) || t->k == TY_ARRAY || t->k == TY_FUNC; }
+static bool sgn(Type *t) { t = unqual(t); return !(t->is_unsigned || t->k == TY_PTR || t->k == TY_BOOL); }
+static unsigned algn(Type *t) { int a = unqual(t)->align; return a > 0 ? (unsigned)a : 1; }
+static rch_type ity(void) { return RCH_I64; }
+
+static void set_loc(Loc l) {
+  if (!dbg || l.line <= 0 || l.file < 0 || l.file >= file_names.n) return;
+  if (l.file == cur_loc.file && l.line == cur_loc.line && l.col == cur_loc.col) return;
+  cur_loc = l;
+  rch_builder_set_loc(B, (const char *)file_names.d[l.file], (uint32_t)l.line, (uint32_t)l.col);
+}
+
+static void begin_block(rch_block *b) { BLK = b; B = rch_builder_at(b); cur_loc = (Loc){-1, 0, 0}; }
+static rch_block *new_block(size_t nargs, const rch_type *tys) { return rch_block_new(F, nargs, tys); }
+static rch_block *new_block0(void) { return new_block(0, NULL); }
+
+static rch_val iconst(rch_type t, int64_t v) { return rch_iconst(B, t, v); }
+
+/* a block that has been terminated; code generated after it goes into a fresh unreachable block */
+static void start_dead(void) { begin_block(new_block0()); }
+static void jump(rch_block *to) { rch_br(B, to, NULL, 0); start_dead(); }
+static void jump_to_and_continue(rch_block *to) { rch_br(B, to, NULL, 0); begin_block(to); }
+
+static rch_val ptr_off(rch_val p, int64_t off) {
+  if (!off) return p;
+  return rch_ptradd(B, p, iconst(RCH_I64, off));
+}
+
+/* slots for locals */
+static uint32_t slot_of(Obj *v) {
+  if (v->slot < 0) {
+    int sz = unqual(v->ty)->size;
+    int al = v->user_align > unqual(v->ty)->align ? v->user_align : unqual(v->ty)->align;
+    v->slot = (int)rch_func_slot_new(F, sz > 0 ? (uint64_t)sz : 1, (uint32_t)(al > 0 ? al : 1));
+  }
+  return (uint32_t)v->slot;
+}
+static rch_val temp_slot_addr(Type *t) {
+  int sz = unqual(t)->size;
+  uint32_t s = rch_func_slot_new(F, sz > 0 ? (uint64_t)sz : 1, (uint32_t)unqual(t)->align > 0 ? (uint32_t)unqual(t)->align : 1);
+  return rch_slotaddr(B, s);
+}
+
+/* ---------------------------------------------------- symbols */
+static Vec obj_done;
+static rch_sym obj_sym(Obj *o);
+static void define_global(Obj *o);
+
+static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va_types) {
+  Type *ft = unqual(fty);
+  rch_type pt[256];
+  size_t n = 0;
+  Param *p;
+  rch_type ret = rtype(ft->base);
+  (void)ok;
+  if (is_aggregate(unqual(ft->base))) { error_at(cur_loc.line ? (Loc){cur_loc.file, cur_loc.line, cur_loc.col} : (Loc){0, 0, 0}, "returning a struct by value is not supported yet"); ret = RCH_VOID; }
+  for (p = ft->params; p && n < 250; p = p->next) {
+    if (is_aggregate(unqual(p->ty))) { error_at((Loc){0, 0, 0}, "passing a struct by value is not supported yet"); pt[n++] = RCH_PTR; }
+    else pt[n++] = rtype(p->ty);
+  }
+  if (extra_va || (ft->variadic && va_types)) {
+    size_t nfixed = n, i;
+    for (i = 0; i < extra_va && n < 250; i++) pt[n++] = va_types[i];
+    return rch_sig_new_va(M, ret, pt, n, nfixed);
+  }
+  if (ft->variadic) return rch_sig_new_va(M, ret, pt, n, n);
+  return rch_sig_new(M, ret, pt, n);
+}
+
+static const char *sym_name(Obj *o) { return o->asm_name ? o->asm_name : o->name; }
+
+static rch_sym obj_sym(Obj *o) {
+  if (o->gidx < 0) {
+    if (o->is_func) {
+      rch_func *f = rch_func_new(M, sym_name(o), make_sig(o->ty, NULL, 0, NULL), RCH_CC_C);
+      o->gidx = (int)rch_func_index(f);
+      if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, 0);
+      else rch_func_set_attrs(f, RCH_VIS_DEFAULT, o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0);
+    } else {
+      /* data: defined here or external declaration */
+      uint32_t g = rch_global_new(M, sym_name(o), (uint64_t)(unqual(o->ty)->size > 0 ? unqual(o->ty)->size : 1), (uint32_t)(o->user_align > unqual(o->ty)->align ? o->user_align : unqual(o->ty)->align));
+      o->gidx = (int)g;
+      if (!o->is_def) rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, o->is_tls ? RCH_GF_TLS : 0);
+      else define_global(o);
+    }
+  }
+  return o->is_func ? rch_sym_func((uint32_t)o->gidx) : rch_sym_global((uint32_t)o->gidx);
+}
+
+static void define_global(Obj *o) {
+  uint32_t g = (uint32_t)o->gidx;
+  unsigned flags = 0;
+  int size = unqual(o->ty)->size;
+  bool is_const = unqual(o->ty)->is_const && !o->is_tls && o->init_data;
+  Reloc *r;
+  if (o->is_tls) flags |= RCH_GF_TLS;
+  if (is_const || (o->section && !strcmp(o->section, ".rodata"))) flags |= RCH_GF_CONST;
+  rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, o->is_static ? RCH_LINK_INTERNAL : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, flags);
+  if (o->section && strcmp(o->section, ".rodata") != 0) rch_global_set_section(M, g, o->section);
+  if (o->init_data) {
+    rch_global_set_init(M, g, o->init_data, (uint64_t)size);
+    for (r = o->init_rels; r; r = r->next) rch_global_add_reloc(M, g, (uint64_t)r->offset, obj_sym(r->label), r->addend);
+  } else if (size) {
+    /* zero initialised */
+    static uint8_t zeros[1];
+    (void)zeros;
+  }
+}
+
+/* ----------------------------------------------------- expressions */
+static rch_val gen_expr(Node *n);
+static rch_val gen_addr(Node *n);
+static rch_val gen_cond(Node *n);   /* i8 truth value */
+static void gen_stmt(Node *n);
+
+static bool has_cf(Node *n) {
+  Node *a;
+  if (!n) return false;
+  switch (n->k) {
+    case N_LOGAND: case N_LOGOR: case N_COND: case N_STMTEXPR: return true;
+    case N_NUM: case N_FNUM: case N_STR: case N_VAR: return false;
+    default: break;
+  }
+  if (has_cf(n->lhs) || has_cf(n->rhs) || has_cf(n->cond) || has_cf(n->then) || has_cf(n->els)) return true;
+  for (a = n->args; a; a = a->next) if (has_cf(a)) return true;
+  return false;
+}
+
+typedef struct Held { rch_val v; int slot; rch_type t; } Held;
+static Held hold(rch_val v, Type *ty) {
+  Held h;
+  rch_type t = rtype(ty);
+  h.v = v; h.slot = -1; h.t = t;
+  if (is_agg_or_arr(ty)) t = RCH_PTR;
+  h.t = t;
+  h.slot = (int)rch_func_slot_new(F, 8, 8);
+  rch_store(B, t, rch_slotaddr(B, (uint32_t)h.slot), v, 8);
+  return h;
+}
+static rch_val unhold(Held h) { return rch_load(B, h.t, rch_slotaddr(B, (uint32_t)h.slot), 8); }
+
+/* evaluate `first` (address or value) before `second`, surviving control flow in `second` */
+static rch_val gen_then(rch_val first, Type *fty, Node *second, rch_val *second_out, rch_val (*fn)(Node *)) {
+  if (!has_cf(second)) { *second_out = fn(second); return first; }
+  {
+    Held h = hold(first, fty);
+    *second_out = fn(second);
+    return unhold(h);
+  }
+}
+
+static rch_val load_from(rch_val addr, Type *ty) {
+  Type *t = unqual(ty);
+  if (is_agg_or_arr(t)) return addr;
+  return rch_load(B, rtype(t), addr, algn(t) > 8 ? 8 : algn(t));
+}
+static void store_to(rch_val addr, Type *ty, rch_val v) {
+  rch_store(B, rtype(ty), addr, v, algn(ty) > 8 ? 8 : algn(ty));
+}
+
+static void copy_agg(rch_val dst, rch_val src, Type *ty) {
+  int sz = unqual(ty)->size;
+  if (sz) rch_memcpy(B, dst, src, iconst(RCH_I64, sz));
+}
+
+static rch_val bf_load(rch_val addr, Member *m) {
+  rch_type t = rtype(m->ty);
+  int bits = unqual(m->ty)->size * 8;
+  rch_val v = rch_load(B, t, addr, 1);
+  int left = bits - m->bit_off - m->bit_width;
+  if (left) v = rch_shl(B, t, v, iconst(t, left));
+  if (unqual(m->ty)->k == TY_BOOL || unqual(m->ty)->is_unsigned) v = rch_lshr(B, t, v, iconst(t, bits - m->bit_width));
+  else v = rch_ashr(B, t, v, iconst(t, bits - m->bit_width));
+  return v;
+}
+static void bf_store(rch_val addr, Member *m, rch_val v) {
+  rch_type t = rtype(m->ty);
+  int bits = unqual(m->ty)->size * 8;
+  uint64_t mask = (m->bit_width >= 64 ? ~0ULL : ((1ULL << m->bit_width) - 1));
+  rch_val old = rch_load(B, t, addr, 1);
+  rch_val keep = iconst(t, (int64_t)~(mask << m->bit_off));
+  rch_val nv = rch_and(B, t, v, iconst(t, (int64_t)mask));
+  (void)bits;
+  if (m->bit_off) nv = rch_shl(B, t, nv, iconst(t, m->bit_off));
+  rch_store(B, t, addr, rch_or(B, t, rch_and(B, t, old, keep), nv), 1);
+}
+
+static rch_val member_addr(Node *n) {
+  rch_val base = gen_addr(n->lhs);
+  return ptr_off(base, n->member->offset);
+}
+
+/* ---- conversions */
+static rch_val gen_convert(rch_val v, Type *from, Type *to) {
+  Type *f = unqual(from), *t = unqual(to);
+  rch_type rf = rtype(f), rt = rtype(t);
+  if (t->k == TY_VOID) return RCH_NOVAL;
+  if (t->k == TY_BOOL) {
+    if (is_flonum(f)) { rch_val z = rch_fconst(B, rf, 0.0); rch_val eq = rch_binop(B, RCH_OP_FCMP_EQ, rf, v, z); return rch_xor(B, RCH_I8, eq, iconst(RCH_I8, 1)); }
+    if (f->k == TY_PTR) { v = rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, v); rf = RCH_I64; }
+    if (f->k == TY_BOOL) return v;
+    return rch_ne(B, rf, v, iconst(rf, 0));
+  }
+  if (is_flonum(f) && is_flonum(t)) {
+    if (rf == rt) return v;
+    return rch_conv(B, rf == RCH_F32 ? RCH_OP_FPEXT : RCH_OP_FPTRUNC, rt, v);
+  }
+  if (is_flonum(f) && (is_integer(t))) {
+    rch_val r;
+    if (rt == RCH_I8 || rt == RCH_I16) {
+      r = rch_conv(B, RCH_OP_FPTOSI, RCH_I32, v);
+      return rch_trunc(B, rt, r);
+    }
+    if (t->is_unsigned && rt == RCH_I32) { r = rch_conv(B, RCH_OP_FPTOSI, RCH_I64, v); return rch_trunc(B, RCH_I32, r); }
+    return rch_conv(B, t->is_unsigned ? RCH_OP_FPTOUI : RCH_OP_FPTOSI, rt, v);
+  }
+  if (is_integer(f) && is_flonum(t)) {
+    if (rf == RCH_I8 || rf == RCH_I16) { v = sgn(f) ? rch_sext(B, RCH_I32, v) : rch_zext(B, RCH_I32, v); rf = RCH_I32; }
+    if (!sgn(f) && rf == RCH_I32) { v = rch_zext(B, RCH_I64, v); return rch_conv(B, RCH_OP_SITOFP, rt, v); }
+    return rch_conv(B, sgn(f) ? RCH_OP_SITOFP : RCH_OP_UITOFP, rt, v);
+  }
+  if (f->k == TY_PTR && t->k == TY_PTR) return v;
+  if (f->k == TY_PTR) { /* ptr -> int */
+    v = rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, v);
+    if (rt == RCH_I64) return v;
+    return rch_trunc(B, rt, v);
+  }
+  if (t->k == TY_PTR) { /* int -> ptr */
+    if (rf != RCH_I64) v = sgn(f) ? rch_sext(B, RCH_I64, v) : rch_zext(B, RCH_I64, v);
+    return rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, v);
+  }
+  if (is_integer(f) && is_integer(t)) {
+    unsigned bf = rf == RCH_I8 ? 8 : rf == RCH_I16 ? 16 : rf == RCH_I32 ? 32 : 64;
+    unsigned bt = rt == RCH_I8 ? 8 : rt == RCH_I16 ? 16 : rt == RCH_I32 ? 32 : 64;
+    if (bf == bt) return v;
+    if (bf > bt) return rch_trunc(B, rt, v);
+    return sgn(f) ? rch_sext(B, rt, v) : rch_zext(B, rt, v);
+  }
+  return v;
+}
+
+static rch_val arith(BinOp op, Type *ty, rch_val a, rch_val b) {
+  rch_type t = rtype(ty);
+  bool fl = is_flonum(unqual(ty));
+  bool s = sgn(ty);
+  switch (op) {
+    case B_ADD: return fl ? rch_fadd(B, t, a, b) : rch_add(B, t, a, b);
+    case B_SUB: return fl ? rch_fsub(B, t, a, b) : rch_sub(B, t, a, b);
+    case B_MUL: return fl ? rch_fmul(B, t, a, b) : rch_mul(B, t, a, b);
+    case B_DIV: return fl ? rch_fdiv(B, t, a, b) : s ? rch_sdiv(B, t, a, b) : rch_udiv(B, t, a, b);
+    case B_MOD: return s ? rch_srem(B, t, a, b) : rch_urem(B, t, a, b);
+    case B_AND: return rch_and(B, t, a, b);
+    case B_OR: return rch_or(B, t, a, b);
+    case B_XOR: return rch_xor(B, t, a, b);
+    case B_SHL: return rch_shl(B, t, a, b);
+    case B_SHR: return s ? rch_ashr(B, t, a, b) : rch_lshr(B, t, a, b);
+    default: return a;
+  }
+}
+
+static rch_val compare(BinOp op, Type *ty, rch_val a, rch_val b) { /* returns i8 */
+  rch_type t = rtype(ty);
+  bool s = sgn(ty);
+  if (is_flonum(unqual(ty))) {
+    switch (op) {
+      case B_EQ: return rch_binop(B, RCH_OP_FCMP_EQ, t, a, b);
+      case B_NE: return rch_xor(B, RCH_I8, rch_binop(B, RCH_OP_FCMP_EQ, t, a, b), iconst(RCH_I8, 1));
+      case B_LT: return rch_binop(B, RCH_OP_FCMP_LT, t, a, b);
+      default: return rch_binop(B, RCH_OP_FCMP_LE, t, a, b);
+    }
+  }
+  switch (op) {
+    case B_EQ: return rch_eq(B, t, a, b);
+    case B_NE: return rch_ne(B, t, a, b);
+    case B_LT: return s ? rch_slt(B, t, a, b) : rch_ult(B, t, a, b);
+    default: return s ? rch_sle(B, t, a, b) : rch_ule(B, t, a, b);
+  }
+}
+
+static rch_val to_i8_truth(rch_val v, Type *ty) {
+  Type *t = unqual(ty);
+  rch_type r = rtype(t);
+  if (t->k == TY_BOOL) return v;
+  if (is_flonum(t)) { rch_val z = rch_fconst(B, r, 0.0); return rch_xor(B, RCH_I8, rch_binop(B, RCH_OP_FCMP_EQ, r, v, z), iconst(RCH_I8, 1)); }
+  if (t->k == TY_PTR) { v = rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, v); r = RCH_I64; }
+  return rch_ne(B, r, v, iconst(r, 0));
+}
+
+static rch_val gen_cond(Node *n) {
+  switch (n->k) {
+    case N_BIN:
+      if (n->op >= B_EQ) {
+        rch_val a, b;
+        a = gen_expr(n->lhs);
+        a = gen_then(a, n->lhs->ty, n->rhs, &b, gen_expr);
+        return compare(n->op, n->lhs->ty, a, b);
+      }
+      break;
+    case N_LNOT: return rch_xor(B, RCH_I8, gen_cond(n->lhs), iconst(RCH_I8, 1));
+    case N_LOGAND: case N_LOGOR: {
+      rch_type t8 = RCH_I8;
+      rch_block *rhs = new_block0(), *join = new_block(1, &t8);
+      rch_val c1 = gen_cond(n->lhs);
+      rch_val shortv = iconst(RCH_I8, n->k == N_LOGAND ? 0 : 1);
+      if (n->k == N_LOGAND) rch_brif(B, c1, rhs, NULL, 0, join, &shortv, 1);
+      else rch_brif(B, c1, join, &shortv, 1, rhs, NULL, 0);
+      begin_block(rhs);
+      { rch_val c2 = gen_cond(n->rhs); rch_br(B, join, &c2, 1); }
+      begin_block(join);
+      return rch_block_arg(join, 0);
+    }
+    case N_NUM: return iconst(RCH_I8, n->ival != 0);
+    default: break;
+  }
+  return to_i8_truth(gen_expr(n), n->ty);
+}
+
+static void gen_call_args(Node *call, rch_val *vals, int *nvals);
+
+static rch_val gen_builtin(Node *n);
+
+static rch_val gen_expr(Node *n) {
+  Type *ty = n->ty ? unqual(n->ty) : NULL;
+  set_loc(n->loc);
+  switch (n->k) {
+    case N_NUM: {
+      rch_type t = rtype(ty);
+      if (t == RCH_PTR) return rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, iconst(RCH_I64, n->ival));
+      if (t == RCH_VOID) return RCH_NOVAL;
+      return iconst(t, n->ival);
+    }
+    case N_FNUM: return rch_fconst(B, rtype(ty), n->fval);
+    case N_STR: return rch_globaladdr(B, obj_sym(new_string_obj(n->str, n->slen, n->ty, n->loc)));
+    case N_VAR: {
+      rch_val a = gen_addr(n);
+      return load_from(a, n->ty);
+    }
+    case N_ADDR: {
+      if (unqual(n->lhs->ty)->k == TY_FUNC) return gen_addr(n->lhs);
+      return gen_addr(n->lhs);
+    }
+    case N_DEREF: {
+      rch_val a = gen_expr(n->lhs);
+      return load_from(a, n->ty);
+    }
+    case N_MEMBER: {
+      if (n->member->bit_width) return bf_load(member_addr(n), n->member);
+      return load_from(member_addr(n), n->ty);
+    }
+    case N_CAST: {
+      rch_val v = gen_expr(n->lhs);
+      if (ty->k == TY_VOID) return RCH_NOVAL;
+      return gen_convert(v, n->lhs->ty, n->ty);
+    }
+    case N_NEG: {
+      rch_val v = gen_expr(n->lhs);
+      return is_flonum(ty) ? rch_fneg(B, rtype(ty), v) : rch_neg(B, rtype(ty), v);
+    }
+    case N_NOT: return rch_not(B, rtype(ty), gen_expr(n->lhs));
+    case N_LNOT: case N_LOGAND: case N_LOGOR: return rch_zext(B, RCH_I32, gen_cond(n));
+    case N_BIN: {
+      rch_val a, b;
+      a = gen_expr(n->lhs);
+      a = gen_then(a, n->lhs->ty, n->rhs, &b, gen_expr);
+      if (n->op >= B_EQ) return rch_zext(B, RCH_I32, compare(n->op, n->lhs->ty, a, b));
+      if (ty->k == TY_PTR) { /* pointer +/- scaled integer */
+        if (n->op == B_SUB) b = rch_neg(B, RCH_I64, b);
+        return rch_ptradd(B, a, b);
+      }
+      return arith(n->op, n->ty, a, b);
+    }
+    case N_COMMA: gen_expr(n->lhs); return gen_expr(n->rhs);
+    case N_COND: {
+      rch_block *tb = new_block0(), *eb = new_block0(), *join;
+      rch_type jt = is_agg_or_arr(ty) ? RCH_PTR : rtype(ty);
+      rch_val c = gen_cond(n->cond), tv, ev;
+      if (jt == RCH_VOID) join = new_block0(); else join = new_block(1, &jt);
+      rch_brif(B, c, tb, NULL, 0, eb, NULL, 0);
+      begin_block(tb);
+      tv = gen_expr(n->then);
+      if (jt == RCH_VOID) rch_br(B, join, NULL, 0); else rch_br(B, join, &tv, 1);
+      begin_block(eb);
+      ev = gen_expr(n->els);
+      if (jt == RCH_VOID) rch_br(B, join, NULL, 0); else rch_br(B, join, &ev, 1);
+      begin_block(join);
+      return jt == RCH_VOID ? RCH_NOVAL : rch_block_arg(join, 0);
+    }
+    case N_ASSIGN: {
+      rch_val addr, v;
+      Type *lt = unqual(n->lhs->ty);
+      addr = gen_addr(n->lhs);
+      addr = gen_then(addr, pointer_to(ty_char), n->rhs, &v, gen_expr);
+      if (is_aggregate(lt)) { copy_agg(addr, v, lt); return addr; }
+      if (n->lhs->k == N_MEMBER && n->lhs->member->bit_width) {
+        bf_store(addr, n->lhs->member, v);
+        return v;
+      }
+      store_to(addr, lt, v);
+      return v;
+    }
+    case N_OPASSIGN: {
+      rch_val addr, rv, old, nv;
+      Type *lt = unqual(n->lhs->ty);
+      bool bf = n->lhs->k == N_MEMBER && n->lhs->member->bit_width;
+      addr = gen_addr(n->lhs);
+      addr = gen_then(addr, pointer_to(ty_char), n->rhs, &rv, gen_expr);
+      old = bf ? bf_load(addr, n->lhs->member) : load_from(addr, lt);
+      if (lt->k == TY_PTR) {
+        rch_val off = n->op == B_SUB ? rch_neg(B, RCH_I64, rv) : rv;
+        nv = rch_ptradd(B, old, off);
+      } else {
+        rch_val c = gen_convert(old, lt, n->fn_ty);
+        c = arith(n->op, n->fn_ty, c, rv);
+        nv = gen_convert(c, n->fn_ty, lt);
+      }
+      if (bf) bf_store(addr, n->lhs->member, nv); else store_to(addr, lt, nv);
+      return nv;
+    }
+    case N_PREINC: case N_POSTINC: {
+      rch_val addr = gen_addr(n->lhs), old, nv;
+      Type *lt = unqual(n->lhs->ty);
+      bool bf = n->lhs->k == N_MEMBER && n->lhs->member->bit_width;
+      rch_type t = rtype(lt);
+      old = bf ? bf_load(addr, n->lhs->member) : load_from(addr, lt);
+      if (lt->k == TY_PTR) nv = rch_ptradd(B, old, iconst(RCH_I64, n->ival));
+      else if (is_flonum(lt)) nv = rch_fadd(B, t, old, rch_fconst(B, t, (double)n->ival));
+      else if (lt->k == TY_BOOL) nv = iconst(RCH_I8, n->ival > 0);
+      else nv = rch_add(B, t, old, iconst(t, n->ival));
+      if (bf) bf_store(addr, n->lhs->member, nv); else store_to(addr, lt, nv);
+      return n->k == N_PREINC ? nv : old;
+    }
+    case N_CALL: return gen_call(n);
+    case N_STMTEXPR: {
+      Node *s;
+      rch_val result = RCH_NOVAL;
+      for (s = n->body->body; s; s = s->next) {
+        if (!s->next && s->k == N_EXPR && ty->k != TY_VOID) result = gen_expr(s->lhs);
+        else gen_stmt(s);
+      }
+      return result;
+    }
+    case N_BUILTIN: return gen_builtin(n);
+    default:
+      error_at(n->loc, "unsupported expression in code generation (kind %d)", (int)n->k);
+      return RCH_NOVAL;
+  }
+}
+
+static rch_val gen_addr(Node *n) {
+  switch (n->k) {
+    case N_VAR: {
+      Obj *v = n->var;
+      if (v->is_local && !v->is_static) return rch_slotaddr(B, slot_of(v));
+      return rch_globaladdr(B, obj_sym(v));
+    }
+    case N_DEREF: return gen_expr(n->lhs);
+    case N_MEMBER: return member_addr(n);
+    case N_STR: return gen_expr(n);
+    case N_COMMA: gen_expr(n->lhs); return gen_addr(n->rhs);
+    default:
+      if (is_agg_or_arr(n->ty)) return gen_expr(n);
+      error_at(n->loc, "cannot take the address of this expression");
+      return RCH_NOVAL;
+  }
+}
+
+/* -------------------------------------------------------- calls */
+static rch_val gen_call(Node *n);
+
+static rch_val gen_builtin(Node *n) {
+  Type *ty = unqual(n->ty);
+  switch (n->builtin) {
+    case BI_UNREACHABLE: rch_unreachable(B); start_dead(); return RCH_NOVAL;
+    case BI_TRAP: rch_trap(B, 1); start_dead(); return RCH_NOVAL;
+    case BI_BSWAP16: case BI_BSWAP32: case BI_BSWAP64: return rch_bswap(B, rtype(ty), gen_expr(n->args));
+    case BI_CLZ: case BI_CTZ: case BI_POPCOUNT: {
+      Type *at = unqual(n->args->ty);
+      rch_val v = gen_expr(n->args), r;
+      rch_type t = rtype(at);
+      r = n->builtin == BI_CLZ ? rch_clz(B, t, v) : n->builtin == BI_CTZ ? rch_ctz(B, t, v) : rch_ctpop(B, t, v);
+      if (t == RCH_I64) r = rch_trunc(B, RCH_I32, r);
+      return r;
+    }
+    case BI_FFS: {
+      Type *at = unqual(n->args->ty);
+      rch_type t = rtype(at);
+      rch_val v = gen_expr(n->args), r, zero = iconst(t, 0), isz;
+      r = rch_ctz(B, t, v);
+      if (t == RCH_I64) r = rch_trunc(B, RCH_I32, r);
+      r = rch_add(B, RCH_I32, r, iconst(RCH_I32, 1));
+      isz = rch_eq(B, t, v, zero);
+      return rch_select(B, RCH_I32, isz, iconst(RCH_I32, 0), r);
+    }
+    case BI_FABS: return rch_fabs(B, rtype(ty), gen_expr(n->args));
+    case BI_SQRT: return rch_fsqrt(B, rtype(ty), gen_expr(n->args));
+    case BI_FLOOR: return rch_ffloor(B, rtype(ty), gen_expr(n->args));
+    case BI_CEIL: return rch_fceil(B, rtype(ty), gen_expr(n->args));
+    case BI_TRUNC: return rch_ftrunc(B, rtype(ty), gen_expr(n->args));
+    case BI_ADD_OVF: case BI_SUB_OVF: case BI_MUL_OVF: {
+      rch_val a = gen_expr(n->lhs), b, res, ovf, dst;
+      Type *ct = unqual(n->lhs->ty);
+      rch_type t = rtype(ct);
+      bool s = sgn(ct);
+      rch_op op;
+      a = gen_then(a, ct, n->rhs, &b, gen_expr);
+      dst = gen_expr(n->args);
+      res = n->builtin == BI_ADD_OVF ? rch_add(B, t, a, b) : n->builtin == BI_SUB_OVF ? rch_sub(B, t, a, b) : rch_mul(B, t, a, b);
+      op = n->builtin == BI_ADD_OVF ? (s ? RCH_OP_SADD_OVF : RCH_OP_UADD_OVF) : n->builtin == BI_SUB_OVF ? (s ? RCH_OP_SSUB_OVF : RCH_OP_USUB_OVF) : (s ? RCH_OP_SMUL_OVF : RCH_OP_UMUL_OVF);
+      ovf = rch_ovf(B, op, t, a, b);
+      {
+        Type *rt = unqual(n->fn_ty);
+        rch_val cv = gen_convert(res, ct, rt);
+        store_to(dst, rt, cv);
+        if (unqual(rt)->size < ct->size || ((unqual(rt)->is_unsigned != ct->is_unsigned) && unqual(rt)->size == ct->size)) {
+          rch_val back = gen_convert(cv, rt, ct);
+          rch_val ne = rch_ne(B, t, back, res);
+          ovf = rch_or(B, RCH_I8, ovf, ne);
+        }
+      }
+      return ovf;
+    }
+    default: error_at(n->loc, "unsupported builtin in code generation"); return RCH_NOVAL;
+  }
+}
+
+static rch_val gen_call(Node *n) {
+  Node *callee = n->lhs, *a;
+  Type *ft = unqual(n->fn_ty);
+  rch_val vals[256], fnv = 0;
+  Held held[256];
+  int nargs = 0, i;
+  bool direct = false;
+  Obj *fo = NULL;
+  rch_type tys[256];
+  set_loc(n->loc);
+  if (callee->k == N_ADDR && callee->lhs->k == N_VAR && callee->lhs->var->is_func) { direct = true; fo = callee->lhs->var; }
+  /* evaluate arguments left to right, holding earlier values across control flow */
+  {
+    int later_cf[257];
+    int cnt = 0;
+    for (a = n->args; a; a = a->next) cnt++;
+    if (cnt > 250) { error_at(n->loc, "too many arguments"); return RCH_NOVAL; }
+    {
+      int k = 0;
+      later_cf[cnt] = direct ? 0 : 0;
+      for (a = n->args; a; a = a->next) k++;
+      {
+        Node *arr[256];
+        int j = 0;
+        for (a = n->args; a; a = a->next) arr[j++] = a;
+        later_cf[cnt] = 0;
+        for (j = cnt - 1; j >= 0; j--) later_cf[j] = later_cf[j + 1] || has_cf(arr[j]);
+        if (!direct) { bool anycf = later_cf[0]; if (anycf || has_cf(callee)) {} }
+        if (!direct) {
+          fnv = gen_expr(callee);
+          if (later_cf[0]) { held[255] = hold(fnv, pointer_to(ty_char)); }
+        }
+        for (j = 0; j < cnt; j++) {
+          Node *an = arr[j];
+          rch_val v = gen_expr(an);
+          if (is_aggregate(unqual(an->ty))) { error_at(an->loc, "passing a struct by value is not supported yet"); }
+          tys[nargs] = rtype(an->ty);
+          if (is_agg_or_arr(an->ty)) tys[nargs] = RCH_PTR;
+          vals[nargs] = v;
+          if (j + 1 < cnt && later_cf[j + 1]) held[nargs] = hold(v, an->ty);
+          else held[nargs].slot = -1;
+          nargs++;
+        }
+        for (i = 0; i < nargs; i++) if (held[i].slot >= 0) vals[i] = unhold(held[i]);
+        if (!direct && later_cf[0]) fnv = unhold(held[255]);
+      }
+    }
+  }
+  if (is_aggregate(unqual(ft->base))) { error_at(n->loc, "returning a struct by value is not supported yet"); return RCH_NOVAL; }
+  {
+    rch_val r;
+    int nfixed = 0;
+    Param *p;
+    for (p = ft->params; p; p = p->next) nfixed++;
+    if (ft->variadic || !ft->has_proto) {
+      rch_sig sg = rch_sig_new_va(M, rtype(ft->base), tys, (size_t)nargs, (size_t)(ft->has_proto ? nfixed : nargs));
+      if (!ft->has_proto) sg = rch_sig_new(M, rtype(ft->base), tys, (size_t)nargs);
+      if (direct) fnv = rch_globaladdr(B, obj_sym(fo));
+      r = rch_call_indirect(B, fnv, sg, vals, (size_t)nargs);
+    } else if (direct) {
+      r = rch_call(B, (uint32_t)(obj_sym(fo) & 0x7fffffffu), vals, (size_t)nargs);
+    } else {
+      rch_sig sg = rch_sig_new(M, rtype(ft->base), tys, (size_t)nargs);
+      r = rch_call_indirect(B, fnv, sg, vals, (size_t)nargs);
+    }
+    if (ft->base && unqual(ft->base)->k == TY_BOOL) { /* normalise */ }
+    if (fo && fo->is_noreturn) { rch_unreachable(B); start_dead(); }
+    return r;
+  }
+}
+
+/* ----------------------------------------------------- statements */
+static Vec fn_label_blocks;
+
+static rch_block *label_block(Node *l) {
+  if (!l->cg) l->cg = new_block0();
+  return l->cg;
+}
+
+static void gen_stmt(Node *n) {
+  if (!n) return;
+  set_loc(n->loc);
+  switch (n->k) {
+    case N_NOP: return;
+    case N_BLOCK: { Node *s; for (s = n->body; s; s = s->next) gen_stmt(s); return; }
+    case N_EXPR: if (n->lhs->k == N_CALL) gen_call(n->lhs); else gen_expr(n->lhs); return;
+    case N_ZERO: {
+      Obj *v = n->var;
+      int sz = unqual(v->ty)->size;
+      if (sz) rch_memset(B, rch_slotaddr(B, slot_of(v)), iconst(RCH_I8, 0), iconst(RCH_I64, sz));
+      return;
+    }
+    case N_RETURN: {
+      if (!n->lhs) rch_ret(B, RCH_NOVAL);
+      else if (unqual(FN->ty)->base && unqual(unqual(FN->ty)->base)->k == TY_VOID) { gen_expr(n->lhs); rch_ret(B, RCH_NOVAL); }
+      else { rch_val v = n->lhs->k == N_CALL ? gen_call(n->lhs) : gen_expr(n->lhs); rch_ret(B, v); }
+      start_dead();
+      return;
+    }
+    case N_IF: {
+      rch_block *tb = new_block0(), *eb = n->els ? new_block0() : NULL, *end = new_block0();
+      rch_val c = gen_cond(n->cond);
+      rch_brif(B, c, tb, NULL, 0, eb ? eb : end, NULL, 0);
+      begin_block(tb);
+      gen_stmt(n->then);
+      rch_br(B, end, NULL, 0);
+      if (eb) { begin_block(eb); gen_stmt(n->els); rch_br(B, end, NULL, 0); }
+      begin_block(end);
+      return;
+    }
+    case N_FOR: {
+      rch_block *cond = new_block0(), *body = new_block0(), *inc = new_block0(), *end = new_block0();
+      Loop *lp = xmalloc(sizeof *lp);
+      lp->brk = end; lp->cont = inc;
+      n->cg = lp;
+      if (n->init) gen_stmt(n->init);
+      jump_to_and_continue(cond);
+      if (n->cond) { rch_val c = gen_cond(n->cond); rch_brif(B, c, body, NULL, 0, end, NULL, 0); }
+      else rch_br(B, body, NULL, 0);
+      begin_block(body);
+      gen_stmt(n->then);
+      jump_to_and_continue(inc);
+      if (n->inc) gen_expr(n->inc);
+      rch_br(B, cond, NULL, 0);
+      begin_block(end);
+      return;
+    }
+    case N_DO: {
+      rch_block *body = new_block0(), *cond = new_block0(), *end = new_block0();
+      Loop *lp = xmalloc(sizeof *lp);
+      lp->brk = end; lp->cont = cond;
+      n->cg = lp;
+      jump_to_and_continue(body);
+      gen_stmt(n->then);
+      jump_to_and_continue(cond);
+      { rch_val c = gen_cond(n->cond); rch_brif(B, c, body, NULL, 0, end, NULL, 0); }
+      begin_block(end);
+      return;
+    }
+    case N_BREAK: {
+      Node *t = n->target;
+      if (t) { Loop *lp = t->cg; rch_br(B, lp->brk, NULL, 0); }
+      start_dead();
+      return;
+    }
+    case N_CONT: {
+      Node *t = n->target;
+      if (t) { Loop *lp = t->cg; rch_br(B, lp->cont, NULL, 0); }
+      start_dead();
+      return;
+    }
+    case N_SWITCH: {
+      int i, nc = n->cases.n, total = 0, k = 0;
+      uint64_t *vals;
+      rch_block **tg;
+      rch_block *dflt, *end = new_block0();
+      Loop *lp = xmalloc(sizeof *lp);
+      rch_val c = gen_expr(n->cond);
+      const rch_val **cargs;
+      size_t *ncargs;
+      rch_type ct = rtype(n->cond->ty);
+      for (i = 0; i < nc; i++) { Node *cn = n->cases.d[i]; long span = cn->ival2 - cn->ival + 1; if (span < 1 || span > 4096) { error_at(cn->loc, "case range too large"); span = 1; } total += (int)span; }
+      vals = xmalloc((size_t)(total + 1) * 8);
+      tg = xmalloc((size_t)(total + 1) * sizeof *tg);
+      cargs = xmalloc((size_t)(total + 1) * sizeof *cargs);
+      ncargs = xmalloc((size_t)(total + 1) * sizeof *ncargs);
+      lp->brk = end; lp->cont = NULL;
+      n->cg = lp;
+      for (i = 0; i < nc; i++) {
+        Node *cn = n->cases.d[i];
+        long v;
+        cn->cg = new_block0();
+        for (v = cn->ival; v <= cn->ival2 && v - cn->ival < 4096; v++) { vals[k] = (uint64_t)v; tg[k] = cn->cg; k++; }
+      }
+      if (n->default_case) { n->default_case->cg = new_block0(); dflt = n->default_case->cg; } else dflt = end;
+      rch_switch(B, ct, c, dflt, NULL, 0, (size_t)k, vals, tg, cargs, ncargs);
+      start_dead();
+      gen_stmt(n->then);
+      rch_br(B, end, NULL, 0);
+      begin_block(end);
+      return;
+    }
+    case N_CASE: case N_DEFAULT: {
+      rch_block *b = n->cg;
+      if (b) jump_to_and_continue(b);
+      gen_stmt(n->lhs);
+      return;
+    }
+    case N_LABEL: {
+      rch_block *b = label_block(n);
+      jump_to_and_continue(b);
+      gen_stmt(n->lhs);
+      return;
+    }
+    case N_GOTO: {
+      if (n->target) rch_br(B, label_block(n->target), NULL, 0); else rch_unreachable(B);
+      start_dead();
+      return;
+    }
+    default:
+      error_at(n->loc, "unsupported statement in code generation (kind %d)", (int)n->k);
+  }
+}
+
+/* wire N_CALL into gen_expr */
+static rch_val gen_expr_wrap(Node *n) {
+  if (n->k == N_CALL) return gen_call(n);
+  return gen_expr(n);
+}
+
+static void gen_function(Obj *fo) {
+  Type *ft = unqual(fo->ty);
+  Param *p;
+  Obj *v;
+  size_t np = 0, i;
+  rch_type pt[256];
+  rch_func *f;
+  rch_block *entry;
+  FN = fo;
+  (void)obj_sym(fo);
+  f = rch_func_at(M, (size_t)fo->gidx);
+  F = f;
+  for (p = ft->params; p; p = p->next) pt[np++] = is_aggregate(unqual(p->ty)) ? RCH_PTR : rtype(p->ty);
+  entry = rch_block_new(f, np, pt);
+  begin_block(entry);
+  cur_loc = (Loc){-1, 0, 0};
+  for (v = fo->params, i = 0; v; v = v->next_param, i++) {
+    rch_val a = rch_block_arg(entry, i);
+    if (is_aggregate(unqual(v->ty))) { error_at(v->loc, "struct parameters are not supported yet"); continue; }
+    rch_store(B, pt[i], rch_slotaddr(B, slot_of(v)), a, algn(v->ty) > 8 ? 8 : algn(v->ty));
+    if (v->name) rch_value_set_name(f, a, v->name);
+  }
+  set_loc(fo->loc);
+  gen_stmt(fo->body);
+  /* fall off the end */
+  {
+    Type *rt = unqual(ft->base);
+    if (rt->k == TY_VOID) rch_ret(B, RCH_NOVAL);
+    else if (is_aggregate(rt)) rch_unreachable(B);
+    else if (is_flonum(rt)) rch_ret(B, rch_fconst(B, rtype(rt), 0.0));
+    else if (rt->k == TY_PTR) rch_ret(B, rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, iconst(RCH_I64, 0)));
+    else rch_ret(B, iconst(rtype(rt), 0));
+  }
+  F = NULL;
+}
+
+rch_module *codegen_unit(const char *name, bool debug) {
+  int i;
+  src_name = name;
+  dbg = debug;
+  M = rch_module_new(NULL);
+  (void)ity;
+  (void)gen_expr_wrap;
+  /* functions first (they may create string and static objects), then data */
+  for (i = 0; i < unit.globals.n; i++) {
+    Obj *o = unit.globals.d[i];
+    if (o->is_func && o->is_def && o->body) {
+      if (o->is_static && o->is_inline && !o->is_used) continue;
+      gen_function(o);
+    }
+  }
+  for (i = 0; i < unit.globals.n; i++) {
+    Obj *o = unit.globals.d[i];
+    if (o->is_func) continue;
+    if (!o->is_def) continue;
+    if (o->is_static && o->name[0] == '.' && o->gidx < 0 && o->name[1] == 'L') { /* anonymous: only if referenced */ continue; }
+    if (o->is_static && o->gidx < 0 && !o->is_used && o->init_data == NULL && 0) continue;
+    (void)obj_sym(o);
+  }
+  (void)obj_done;
+  (void)fn_label_blocks;
+  return M;
+}
