@@ -400,6 +400,7 @@ static rch_val gen_expr(Node *n) {
         if (n->op == B_SUB) b = rch_neg(B, RCH_I64, b);
         return rch_ptradd(B, a, b);
       }
+      if (n->op == B_SHL || n->op == B_SHR) b = gen_convert(b, n->rhs->ty, n->ty);
       return arith(n->op, n->ty, a, b);
     }
     case N_COMMA: gen_expr(n->lhs); return gen_expr(n->rhs);
@@ -443,6 +444,7 @@ static rch_val gen_expr(Node *n) {
         nv = rch_ptradd(B, old, off);
       } else {
         rch_val c = gen_convert(old, lt, n->fn_ty);
+        if (n->op == B_SHL || n->op == B_SHR) rv = gen_convert(rv, n->rhs->ty, n->fn_ty);
         c = arith(n->op, n->fn_ty, c, rv);
         nv = gen_convert(c, n->fn_ty, lt);
       }

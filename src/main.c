@@ -317,7 +317,7 @@ int main(int argc, char **argv) {
       if (rch_verify(m, 0, &dl) != RCH_OK) {
         size_t k;
         fprintf(stderr, "rcc: internal error: generated IR does not verify\n");
-        for (k = 0; dl && k < rch_diag_count(dl); k++) fprintf(stderr, "  %s: %s\n", rch_diag_code(dl, k), rch_diag_message(dl, k));
+        for (k = 0; dl && k < rch_diag_count(dl); k++) if (rch_diag_severity(dl, k) == RCH_SEV_ERROR) fprintf(stderr, "  %s: %s (func %d block %d inst %d)\n", rch_diag_code(dl, k), rch_diag_message(dl, k), rch_diag_func(dl, k), rch_diag_block(dl, k), rch_diag_inst(dl, k));
         if (getenv("RCC_DUMP_IR")) rch_text_print(m, write_cb, stderr);
         return 1;
       }

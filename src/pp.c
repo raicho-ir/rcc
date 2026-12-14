@@ -665,7 +665,19 @@ static Tok *skip_cond_block(Tok *t) {
     if (t->bol && is_p(t, '#')) {
       Tok *d = t->next;
       if (d->k == T_ID && !d->bol) {
-        if (is_id(d, "if") || is_id(d, "ifdef") || is_id(d, "ifndef")) { t = skip_cond_block(skip_line(d)); continue; }
+        if (is_id(d, "if") || is_id(d, "ifdef") || is_id(d, "ifndef")) {
+          /* skip the whole nested conditional, up to and including its #endif */
+          t = skip_line(d);
+          for (;;) {
+            Tok *e;
+            t = skip_cond_block(t);
+            if (t->k == T_EOF) break;
+            e = t->next;
+            t = skip_line(e);
+            if (is_id(e, "endif")) break;
+          }
+          continue;
+        }
         if (is_id(d, "elif") || is_id(d, "else") || is_id(d, "endif")) return t;
       }
     }

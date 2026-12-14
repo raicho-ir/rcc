@@ -1346,6 +1346,7 @@ static Node *function_def(Obj *fn, Type *fty, Loc loc) {
   if (t->variadic) fn->has_va = true;
   /* old-style parameter lists are not supported; the body follows */
   fn->body = compound_stmt();
+  resolve_gotos();
   leave_scope();
   cur_fn = savefn;
   return fn->body;
