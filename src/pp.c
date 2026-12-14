@@ -849,6 +849,8 @@ void pp_init(void) {
   m = add_macro("__INCLUDE_LEVEL__"); m->builtin = builtin_level;
 }
 
+const char *pp_prelude;
+
 Tok *preprocess_file(const char *path) {
   size_t len;
   char *src = read_file(path, &len);
@@ -859,6 +861,14 @@ Tok *preprocess_file(const char *path) {
   VPUSH(file_names, xstrdup(path));
   VPUSH(deps, xstrdup(path));
   t = lex_buffer(src, len, fid);
+  if (pp_prelude) {
+    int pf = file_names.n;
+    Tok *pt, *e;
+    VPUSH(file_names, xstrdup("<builtin>"));
+    pt = lex_buffer(pp_prelude, strlen(pp_prelude), pf);
+    for (e = pt; e->next && e->next->k != T_EOF; e = e->next) {}
+    if (pt->k != T_EOF) { e->next = t; t = pt; }
+  }
   return preprocess2(t);
 }
 

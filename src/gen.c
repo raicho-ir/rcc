@@ -31,6 +31,8 @@ static rch_type rtype(Type *t) {
 static bool is_agg_or_arr(Type *t) { t = unqual(t); return is_aggregate(t) || t->k == TY_ARRAY || t->k == TY_FUNC; }
 static bool sgn(Type *t) { t = unqual(t); return !(t->is_unsigned || t->k == TY_PTR || t->k == TY_BOOL); }
 static unsigned algn(Type *t) { int a = unqual(t)->align; return a > 0 ? (unsigned)a : 1; }
+static unsigned tw(rch_type t) { switch (t) { case RCH_I8: return 1; case RCH_I16: return 2; case RCH_I32: case RCH_F32: return 4; default: return 8; } }
+static unsigned ca(rch_type t, unsigned a) { unsigned w = tw(t), l = 0; if (a > w || !a) a = a ? w : 1; while ((1u << (l + 1)) <= a) l++; return l; } /* log2 of the access alignment */
 static rch_type ity(void) { return RCH_I64; }
 
 static void set_loc(Loc l) {
@@ -164,10 +166,10 @@ static Held hold(rch_val v, Type *ty) {
   if (is_agg_or_arr(ty)) t = RCH_PTR;
   h.t = t;
   h.slot = (int)rch_func_slot_new(F, 8, 8);
-  rch_store(B, t, rch_slotaddr(B, (uint32_t)h.slot), v, 8);
+  rch_store(B, t, rch_slotaddr(B, (uint32_t)h.slot), v, ca(t, 8));
   return h;
 }
-static rch_val unhold(Held h) { return rch_load(B, h.t, rch_slotaddr(B, (uint32_t)h.slot), 8); }
+static rch_val unhold(Held h) { return rch_load(B, h.t, rch_slotaddr(B, (uint32_t)h.slot), ca(h.t, 8)); }
 
 /* evaluate `first` (address or value) before `second`, surviving control flow in `second` */
 static rch_val gen_then(rch_val first, Type *fty, Node *second, rch_val *second_out, rch_val (*fn)(Node *)) {
@@ -182,10 +184,10 @@ static rch_val gen_then(rch_val first, Type *fty, Node *second, rch_val *second_
 static rch_val load_from(rch_val addr, Type *ty) {
   Type *t = unqual(ty);
   if (is_agg_or_arr(t)) return addr;
-  return rch_load(B, rtype(t), addr, algn(t) > 8 ? 8 : algn(t));
+  return rch_load(B, rtype(t), addr, ca(rtype(t), algn(t)));
 }
 static void store_to(rch_val addr, Type *ty, rch_val v) {
-  rch_store(B, rtype(ty), addr, v, algn(ty) > 8 ? 8 : algn(ty));
+  rch_store(B, rtype(ty), addr, v, ca(rtype(ty), algn(ty)));
 }
 
 static void copy_agg(rch_val dst, rch_val src, Type *ty) {
@@ -345,6 +347,7 @@ static rch_val gen_cond(Node *n) {
   return to_i8_truth(gen_expr(n), n->ty);
 }
 
+static rch_val gen_call(Node *n);
 static void gen_call_args(Node *call, rch_val *vals, int *nvals);
 
 static rch_val gen_builtin(Node *n);
@@ -782,7 +785,7 @@ static void gen_function(Obj *fo) {
   for (v = fo->params, i = 0; v; v = v->next_param, i++) {
     rch_val a = rch_block_arg(entry, i);
     if (is_aggregate(unqual(v->ty))) { error_at(v->loc, "struct parameters are not supported yet"); continue; }
-    rch_store(B, pt[i], rch_slotaddr(B, slot_of(v)), a, algn(v->ty) > 8 ? 8 : algn(v->ty));
+    rch_store(B, pt[i], rch_slotaddr(B, slot_of(v)), a, ca(pt[i], algn(v->ty)));
     if (v->name) rch_value_set_name(f, a, v->name);
   }
   set_loc(fo->loc);

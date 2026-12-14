@@ -1,0 +1,401 @@
+/* main.c - the rcc driver:  rcc input.c -o output.exe */
+#include "rcc.h"
+#include "raicho.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+#ifdef _WIN32
+#include <process.h>
+#endif
+
+bool opt_debug, opt_wall, opt_pedantic;
+
+static const char *VERSION = "rcc 0.1.0 (Raicho C compiler)";
+
+static void usage(void) {
+  fputs("usage: rcc [options] file...\n"
+        "  -o FILE        output file (default a.out / a.exe)\n"
+        "  -c             compile to an object file\n"
+        "  -S             write Raicho IR text (.rcht)\n"
+        "  -emit-rchb     write Raicho IR binary (.rchb)\n"
+        "  -E             preprocess only\n"
+        "  -M / -MD       print dependencies\n"
+        "  -I DIR, -isystem DIR, -D N[=V], -U N, -include FILE\n"
+        "  -O0..-O3, -Os  optimisation level (maps to Raicho pipelines O0, FAST, FULL, MAX)\n"
+        "  -g             debug info (DWARF / CodeView line tables)\n"
+        "  -target T      x86_64-linux, x86_64-windows, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos\n"
+        "  -fPIC, -fno-pic, -w, -Wall, -std=...   accepted\n"
+        "  --kernel       freestanding object: no unwind tables, no debug info\n"
+        "  -l LIB, -L DIR link through the system C compiler (when the built-in linker is not enough)\n"
+        "  --version\n", stderr);
+}
+
+static const char *host_target(void) {
+#if defined(_WIN32)
+  return "x86_64-windows";
+#elif defined(__APPLE__) && defined(__aarch64__)
+  return "aarch64-macos";
+#elif defined(__APPLE__)
+  return "x86_64-macos";
+#elif defined(__aarch64__)
+  return "aarch64-linux";
+#elif defined(__riscv)
+  return "riscv64-linux";
+#else
+  return "x86_64-linux";
+#endif
+}
+
+static void set_target(const char *name) {
+  if (!strcmp(name, "x86_64-linux") || !strcmp(name, "x86_64-linux-gnu")) { tgt = (Target){"x86_64-linux", OS_LINUX, ARCH_X64, 8, 4, true}; }
+  else if (!strcmp(name, "x86_64-windows") || !strcmp(name, "x86_64-w64-mingw32") || !strcmp(name, "x86_64-windows-msvc")) { tgt = (Target){"x86_64-windows", OS_WINDOWS, ARCH_X64, 4, 2, true}; }
+  else if (!strcmp(name, "aarch64-linux") || !strcmp(name, "aarch64-linux-gnu")) { tgt = (Target){"aarch64-linux", OS_LINUX, ARCH_A64, 8, 4, false}; }
+  else if (!strcmp(name, "riscv64-linux") || !strcmp(name, "riscv64-linux-gnu")) { tgt = (Target){"riscv64-linux", OS_LINUX, ARCH_RV64, 8, 4, true}; }
+  else if (!strcmp(name, "x86_64-macos") || !strcmp(name, "x86_64-apple-darwin")) { tgt = (Target){"x86_64-macos", OS_MACOS, ARCH_X64, 8, 4, true}; }
+  else if (!strcmp(name, "aarch64-macos") || !strcmp(name, "arm64-macos") || !strcmp(name, "aarch64-apple-darwin")) { tgt = (Target){"aarch64-macos", OS_MACOS, ARCH_A64, 8, 4, true}; }
+  else fatal("unsupported target '%s'", name);
+}
+
+static void def(const char *n, const char *v) { pp_define(n, v); }
+static void defi(const char *n, long long v) { char b[64]; snprintf(b, sizeof b, "%lld", v); pp_define(n, b); }
+
+static void predefined(void) {
+  bool lp64 = tgt.long_size == 8;
+  def("__STDC__", "1"); def("__STDC_VERSION__", "201112L"); def("__STDC_HOSTED__", "1");
+  def("__STDC_UTF_16__", "1"); def("__STDC_UTF_32__", "1"); def("__STDC_NO_ATOMICS__", "1"); def("__STDC_NO_THREADS__", "1");
+  def("__STDC_NO_COMPLEX__", "1"); def("__STDC_NO_VLA__", "1");
+  def("__rcc__", "1"); def("__RCC__", "1"); def("__raicho__", "1");
+  def("__CHAR_BIT__", "8");
+  def("__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__"); def("__ORDER_LITTLE_ENDIAN__", "1234"); def("__ORDER_BIG_ENDIAN__", "4321");
+  def("__LITTLE_ENDIAN__", "1");
+  def("__SIZEOF_INT__", "4"); def("__SIZEOF_SHORT__", "2"); def("__SIZEOF_LONG_LONG__", "8");
+  def("__SIZEOF_FLOAT__", "4"); def("__SIZEOF_DOUBLE__", "8"); def("__SIZEOF_LONG_DOUBLE__", "8");
+  def("__SIZEOF_POINTER__", "8"); def("__SIZEOF_SIZE_T__", "8"); def("__SIZEOF_WCHAR_T__", tgt.wchar_size == 2 ? "2" : "4");
+  def("__SIZEOF_PTRDIFF_T__", "8");
+  def("__SIZEOF_LONG__", lp64 ? "8" : "4");
+  def("__INT_MAX__", "2147483647"); def("__SCHAR_MAX__", "127"); def("__SHRT_MAX__", "32767");
+  def("__LONG_LONG_MAX__", "9223372036854775807LL"); def("__LONG_MAX__", lp64 ? "9223372036854775807L" : "2147483647L");
+  def("__INT8_TYPE__", "signed char"); def("__INT16_TYPE__", "short"); def("__INT32_TYPE__", "int"); def("__INT64_TYPE__", lp64 ? "long" : "long long");
+  def("__UINT8_TYPE__", "unsigned char"); def("__UINT16_TYPE__", "unsigned short"); def("__UINT32_TYPE__", "unsigned int");
+  def("__UINT64_TYPE__", lp64 ? "unsigned long" : "unsigned long long");
+  def("__INTMAX_TYPE__", lp64 ? "long" : "long long"); def("__UINTMAX_TYPE__", lp64 ? "unsigned long" : "unsigned long long");
+  def("__SIZE_TYPE__", lp64 ? "unsigned long" : "unsigned long long");
+  def("__PTRDIFF_TYPE__", lp64 ? "long" : "long long");
+  def("__INTPTR_TYPE__", lp64 ? "long" : "long long"); def("__UINTPTR_TYPE__", lp64 ? "unsigned long" : "unsigned long long");
+  def("__WCHAR_TYPE__", tgt.wchar_size == 2 ? "unsigned short" : "int");
+  def("__WINT_TYPE__", tgt.wchar_size == 2 ? "unsigned short" : "unsigned int");
+  def("__CHAR16_TYPE__", "unsigned short"); def("__CHAR32_TYPE__", "unsigned int");
+  def("__INT_LEAST8_TYPE__", "signed char"); def("__INT_FAST8_TYPE__", "signed char");
+  def("__GNUC__", "4"); def("__GNUC_MINOR__", "2"); def("__GNUC_PATCHLEVEL__", "1");
+  def("__VERSION__", "\"rcc 0.1\"");
+  def("__OPTIMIZE__", "1");
+  def("__NO_INLINE__", "1");
+  def("__FLT_EVAL_METHOD__", "0");
+  def("__FLT_MAX__", "3.40282346638528859812e+38F"); def("__FLT_MIN__", "1.17549435082228750797e-38F"); def("__FLT_EPSILON__", "1.19209289550781250000e-7F");
+  def("__DBL_MAX__", "1.79769313486231570815e+308"); def("__DBL_MIN__", "2.22507385850720138309e-308"); def("__DBL_EPSILON__", "2.22044604925031308085e-16");
+  def("__FLT_DIG__", "6"); def("__DBL_DIG__", "15"); def("__FLT_MANT_DIG__", "24"); def("__DBL_MANT_DIG__", "53");
+  def("__LDBL_MAX__", "1.79769313486231570815e+308L"); def("__LDBL_MIN__", "2.22507385850720138309e-308L"); def("__LDBL_EPSILON__", "2.22044604925031308085e-16L");
+  def("__LDBL_DIG__", "15"); def("__LDBL_MANT_DIG__", "53");
+  def("__FLT_RADIX__", "2"); def("__DBL_MAX_EXP__", "1024"); def("__FLT_MAX_EXP__", "128"); def("__DBL_MIN_EXP__", "(-1021)"); def("__FLT_MIN_EXP__", "(-125)");
+  def("__DBL_MAX_10_EXP__", "308"); def("__FLT_MAX_10_EXP__", "38"); def("__DBL_MIN_10_EXP__", "(-307)"); def("__FLT_MIN_10_EXP__", "(-37)");
+  def("__DBL_DECIMAL_DIG__", "17"); def("__FLT_DECIMAL_DIG__", "9"); def("__DECIMAL_DIG__", "17");
+  def("__LDBL_MAX_EXP__", "1024"); def("__LDBL_MIN_EXP__", "(-1021)"); def("__LDBL_DECIMAL_DIG__", "17");
+  if (lp64) { def("__LP64__", "1"); def("_LP64", "1"); }
+  if (tgt.arch == ARCH_X64) { def("__x86_64__", "1"); def("__x86_64", "1"); def("__amd64__", "1"); def("__amd64", "1"); }
+  if (tgt.arch == ARCH_A64) { def("__aarch64__", "1"); def("__arm64__", "1"); if (tgt.os == OS_MACOS) def("__ARM_64BIT_STATE", "1"); }
+  if (tgt.arch == ARCH_RV64) { def("__riscv", "1"); def("__riscv_xlen", "64"); }
+  if (tgt.os == OS_LINUX) { def("__linux__", "1"); def("__linux", "1"); def("__gnu_linux__", "1"); def("__unix__", "1"); def("__unix", "1"); def("__ELF__", "1"); }
+  if (tgt.os == OS_WINDOWS) { def("_WIN32", "1"); def("_WIN64", "1"); def("__WIN32__", "1"); def("__WIN64__", "1"); def("WIN32", "1"); def("__MINGW32__", "1"); def("__MINGW64__", "1"); }
+  if (tgt.os == OS_MACOS) { def("__APPLE__", "1"); def("__MACH__", "1"); def("__APPLE_CC__", "1"); def("__unix__", "1"); }
+  if (!tgt.char_signed) def("__CHAR_UNSIGNED__", "1");
+  defi("__ATOMIC_RELAXED", 0); defi("__ATOMIC_CONSUME", 1); defi("__ATOMIC_ACQUIRE", 2); defi("__ATOMIC_RELEASE", 3);
+  defi("__ATOMIC_ACQ_REL", 4); defi("__ATOMIC_SEQ_CST", 5);
+  def("__extension__", "");
+}
+
+static const char *prelude_src =
+  "void *__builtin_memcpy(void *, const void *, __SIZE_TYPE__) __asm__(\"memcpy\");\n"
+  "void *__builtin_memmove(void *, const void *, __SIZE_TYPE__) __asm__(\"memmove\");\n"
+  "void *__builtin_memset(void *, int, __SIZE_TYPE__) __asm__(\"memset\");\n"
+  "int __builtin_memcmp(const void *, const void *, __SIZE_TYPE__) __asm__(\"memcmp\");\n"
+  "__SIZE_TYPE__ __builtin_strlen(const char *) __asm__(\"strlen\");\n"
+  "int __builtin_strcmp(const char *, const char *) __asm__(\"strcmp\");\n"
+  "int __builtin_strncmp(const char *, const char *, __SIZE_TYPE__) __asm__(\"strncmp\");\n"
+  "char *__builtin_strcpy(char *, const char *) __asm__(\"strcpy\");\n"
+  "char *__builtin_strncpy(char *, const char *, __SIZE_TYPE__) __asm__(\"strncpy\");\n"
+  "char *__builtin_strcat(char *, const char *) __asm__(\"strcat\");\n"
+  "char *__builtin_strchr(const char *, int) __asm__(\"strchr\");\n"
+  "void *__builtin_malloc(__SIZE_TYPE__) __asm__(\"malloc\");\n"
+  "void __builtin_free(void *) __asm__(\"free\");\n"
+  "void __builtin_abort(void) __attribute__((noreturn)) __asm__(\"abort\");\n"
+  "void __builtin_exit(int) __attribute__((noreturn)) __asm__(\"exit\");\n"
+  "int __builtin_abs(int) __asm__(\"abs\");\n"
+  "long __builtin_labs(long) __asm__(\"labs\");\n"
+  "int __builtin_printf(const char *, ...) __asm__(\"printf\");\n"
+  "int __builtin_puts(const char *) __asm__(\"puts\");\n"
+  "int __builtin_putchar(int) __asm__(\"putchar\");\n"
+  "double __builtin_sin(double) __asm__(\"sin\");\n"
+  "double __builtin_cos(double) __asm__(\"cos\");\n"
+  "double __builtin_pow(double, double) __asm__(\"pow\");\n"
+  "double __builtin_exp(double) __asm__(\"exp\");\n"
+  "double __builtin_log(double) __asm__(\"log\");\n"
+  "double __builtin_fmod(double, double) __asm__(\"fmod\");\n"
+  "double __builtin_ceil_(double) __asm__(\"ceil\");\n";
+
+static const char *exe_dir(const char *argv0) {
+  char *p = xstrdup(argv0);
+  char *s = strrchr(p, '/');
+#ifdef _WIN32
+  char *b = strrchr(p, '\\');
+  if (b && (!s || b > s)) s = b;
+#endif
+  if (!s) return ".";
+  *s = 0;
+  return p;
+}
+
+static bool is_dir(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
+
+static int write_cb(void *ctx, const void *d, size_t n) { return fwrite(d, 1, n, (FILE *)ctx) == n ? 0 : 1; }
+
+static const char *replace_ext(const char *path, const char *ext) {
+  const char *slash = strrchr(path, '/');
+  const char *dot = strrchr(path, '.');
+  const char *base = slash ? slash + 1 : path;
+  size_t n;
+  if (!dot || dot < base) n = strlen(path); else n = (size_t)(dot - path);
+  return xfmt("%.*s%s", (int)n, path, ext);
+}
+static const char *base_name(const char *path) { const char *s = strrchr(path, '/'); return s ? s + 1 : path; }
+
+static bool ends_with(const char *s, const char *suf) { size_t a = strlen(s), b = strlen(suf); return a >= b && !strcmp(s + a - b, suf); }
+
+static rch_module *compile_c(const char *path, bool dump_pp, FILE *ppout, const char *dep_target, bool deps_only) {
+  Tok *t = preprocess_file(path);
+  rch_module *m;
+  if (!t) { fprintf(stderr, "rcc: error: cannot read '%s': %s\n", path, strerror(errno)); return NULL; }
+  if (nerrors) return NULL;
+  if (deps_only) { pp_dump_deps(stdout, dep_target); return NULL; }
+  if (dump_pp) { pp_output_text(ppout, t); return NULL; }
+  parse_unit(t);
+  if (nerrors) return NULL;
+  m = codegen_unit(path, opt_debug);
+  if (nerrors) return NULL;
+  return m;
+}
+
+int main(int argc, char **argv) {
+  const char *out = NULL;
+  Vec inputs = {0}, objs = {0}, libdirs = {0}, libs = {0}, forced = {0}, ldflags = {0};
+  bool c_only = false, emit_ir = false, emit_rchb = false, pp_only = false, mdeps = false, kernel = false, no_unwind = false;
+  int olevel = 1, i;
+  const char *target = NULL;
+  const char *incdir = NULL;
+  Vec ipaths = {0}, spaths = {0}, defs = {0};
+  bool nostdinc = false;
+  (void)libdirs; (void)libs; (void)objs;
+
+  for (i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--version") || !strcmp(a, "-v") ) { puts(VERSION); if (argc == 2) return 0; continue; }
+    if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(); return 0; }
+    if (!strcmp(a, "-o") && i + 1 < argc) { out = argv[++i]; continue; }
+    if (!strncmp(a, "-o", 2) && a[2]) { out = a + 2; continue; }
+    if (!strcmp(a, "-c")) { c_only = true; continue; }
+    if (!strcmp(a, "-S")) { emit_ir = true; continue; }
+    if (!strcmp(a, "-emit-rchb")) { emit_rchb = true; continue; }
+    if (!strcmp(a, "-E")) { pp_only = true; continue; }
+    if (!strcmp(a, "-M") || !strcmp(a, "-MM")) { mdeps = true; continue; }
+    if (!strcmp(a, "-MD") || !strcmp(a, "-MMD") || !strcmp(a, "-MP") || !strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) { if (!strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) i++; continue; }
+    if (!strncmp(a, "-I", 2)) { VPUSH(ipaths, a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : "")); continue; }
+    if (!strcmp(a, "-isystem") || !strcmp(a, "-idirafter") || !strcmp(a, "-iquote")) { if (i + 1 < argc) VPUSH(spaths, argv[++i]); continue; }
+    if (!strncmp(a, "-D", 2)) { VPUSH(defs, xfmt("D%s", a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : ""))); continue; }
+    if (!strncmp(a, "-U", 2)) { VPUSH(defs, xfmt("U%s", a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : ""))); continue; }
+    if (!strcmp(a, "-include") && i + 1 < argc) { VPUSH(forced, argv[++i]); continue; }
+    if (!strcmp(a, "-nostdinc")) { nostdinc = true; continue; }
+    if (!strcmp(a, "-g") || !strcmp(a, "-g1") || !strcmp(a, "-g2") || !strcmp(a, "-g3") || !strcmp(a, "-ggdb")) { opt_debug = true; continue; }
+    if (!strcmp(a, "-g0")) { opt_debug = false; continue; }
+    if (a[0] == '-' && a[1] == 'O') { olevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : a[2] == '2' ? 2 : a[2] == '3' ? 3 : a[2] == 's' || a[2] == 'z' ? 2 : a[2] == 0 ? 1 : 1; continue; }
+    if (!strcmp(a, "-target") || !strcmp(a, "--target")) { if (i + 1 < argc) target = argv[++i]; continue; }
+    if (!strncmp(a, "--target=", 9)) { target = a + 9; continue; }
+    if (!strcmp(a, "--kernel") || !strcmp(a, "-ffreestanding")) { kernel = true; continue; }
+    if (!strcmp(a, "-fno-asynchronous-unwind-tables") || !strcmp(a, "-fno-unwind-tables") || !strcmp(a, "--no-unwind")) { no_unwind = true; continue; }
+    if (!strcmp(a, "-w") || !strcmp(a, "-Wall") || !strcmp(a, "-Wextra") || !strcmp(a, "-pedantic") || !strcmp(a, "-Werror") ||
+        !strncmp(a, "-W", 2) || !strncmp(a, "-std=", 5) || !strncmp(a, "-f", 2) || !strncmp(a, "-m", 2) || !strcmp(a, "-pipe") ||
+        !strcmp(a, "-static") || !strcmp(a, "-shared") || !strcmp(a, "-pthread") || !strcmp(a, "-x") || !strcmp(a, "-no-pie") || !strcmp(a, "-pie")) {
+      if (!strcmp(a, "-x") && i + 1 < argc) i++;
+      continue;
+    }
+    if (!strncmp(a, "-l", 2)) { VPUSH(ldflags, a); continue; }
+    if (!strncmp(a, "-L", 2)) { VPUSH(ldflags, a); continue; }
+    if (a[0] == '-' && a[1]) { fprintf(stderr, "rcc: warning: unknown option '%s' ignored\n", a); continue; }
+    VPUSH(inputs, a);
+  }
+  if (!inputs.n) { usage(); return 1; }
+
+  set_target(target ? target : host_target());
+  types_init();
+  pp_init();
+  predefined();
+  for (i = 0; i < defs.n; i++) {
+    const char *d = defs.d[i];
+    if (d[0] == 'D') {
+      char *eq = strchr(d + 1, '=');
+      if (eq) { char *name = xstrndup(d + 1, (size_t)(eq - d - 1)); pp_define(name, eq + 1); }
+      else pp_define(d + 1, "1");
+    } else pp_undef(d + 1);
+  }
+  /* include directories */
+  for (i = 0; i < ipaths.n; i++) pp_add_include(ipaths.d[i], 0);
+  for (i = 0; i < spaths.n; i++) pp_add_include(spaths.d[i], 1);
+  if (!nostdinc) {
+#ifdef RCC_INCDIR
+    incdir = RCC_INCDIR;
+#endif
+    {
+      const char *ed = exe_dir(argv[0]);
+      const char *cand = xfmt("%s/../include", ed);
+      const char *cand2 = xfmt("%s/include", ed);
+      if (is_dir(cand) && is_dir(xfmt("%s/../include/rcc", ed)) == false && !incdir) incdir = cand;
+      if (!incdir || !is_dir(incdir)) incdir = is_dir(cand2) ? cand2 : cand;
+    }
+    if (incdir && is_dir(incdir)) pp_add_include(incdir, 1);
+  }
+  pp_prelude = prelude_src;
+
+  if (pp_only || mdeps) {
+    for (i = 0; i < inputs.n; i++) {
+      FILE *f = out && !mdeps ? fopen(out, "w") : stdout;
+      compile_c(inputs.d[i], true, f, replace_ext(base_name(inputs.d[i]), ".o"), mdeps);
+      if (f != stdout) fclose(f);
+    }
+    return nerrors ? 1 : 0;
+  }
+
+  /* compile every input to a Raicho module */
+  {
+    Vec mods = {0};
+    rch_module *m;
+    int rc = 0;
+    for (i = 0; i < inputs.n; i++) {
+      const char *in = inputs.d[i];
+      if (ends_with(in, ".rcht") || ends_with(in, ".rchb")) {
+        FILE *f = fopen(in, "rb");
+        long n;
+        char *buf;
+        rch_diag_list *dl = NULL;
+        if (!f) { fprintf(stderr, "rcc: error: cannot read '%s'\n", in); return 1; }
+        fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+        buf = xmalloc((size_t)n + 1);
+        if (fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); return 1; }
+        fclose(f);
+        m = ends_with(in, ".rchb") ? rch_module_load_ex(NULL, buf, (size_t)n, &dl) : rch_text_parse(NULL, buf, (size_t)n, &dl);
+        if (!m) { fprintf(stderr, "rcc: error: cannot parse '%s'\n", in); return 1; }
+      } else {
+        m = compile_c(in, false, NULL, NULL, false);
+        if (!m) return 1;
+      }
+      VPUSH(mods, m);
+    }
+    if (mods.n == 1) m = mods.d[0];
+    else {
+      rch_diag_list *dl = NULL;
+      m = NULL;
+      if (rch_link_modules((rch_module *const *)mods.d, (size_t)mods.n, &m, &dl) != RCH_OK || !m) {
+        size_t k;
+        for (k = 0; dl && k < rch_diag_count(dl); k++) fprintf(stderr, "rcc: link: %s\n", rch_diag_message(dl, k));
+        return 1;
+      }
+    }
+    /* verify */
+    {
+      rch_diag_list *dl = NULL;
+      if (rch_verify(m, 0, &dl) != RCH_OK) {
+        size_t k;
+        fprintf(stderr, "rcc: internal error: generated IR does not verify\n");
+        for (k = 0; dl && k < rch_diag_count(dl); k++) fprintf(stderr, "  %s: %s\n", rch_diag_code(dl, k), rch_diag_message(dl, k));
+        if (getenv("RCC_DUMP_IR")) rch_text_print(m, write_cb, stderr);
+        return 1;
+      }
+    }
+    if (emit_ir || emit_rchb) {
+      const char *o = out ? out : replace_ext(base_name(inputs.d[0]), emit_rchb ? ".rchb" : ".rcht");
+      FILE *f = !strcmp(o, "-") ? stdout : fopen(o, "wb");
+      if (!f) fatal("cannot write '%s'", o);
+      if (emit_rchb) rch_module_write(m, write_cb, f); else rch_text_print(m, write_cb, f);
+      if (f != stdout) fclose(f);
+      return 0;
+    }
+    /* optimise and compile */
+    {
+      const char *preset = olevel == 0 ? "O0" : olevel == 1 ? "FAST" : olevel == 2 ? "FULL" : "MAX";
+      rch_pipeline *p = rch_pipeline_parse(preset);
+      rch_target *t = rch_target_get(tgt.name);
+      rch_obj *obj = NULL;
+      rch_diag_list *dl = NULL;
+      unsigned copts = RCH_OPT_PIC;
+      rch_status st;
+      if (!t || !p) fatal("raicho does not support target '%s'", tgt.name);
+      if (kernel) copts |= RCH_OPT_KERNEL;
+      if (no_unwind) copts |= RCH_OPT_NO_UNWIND;
+      if (!opt_debug) copts |= RCH_OPT_NO_DEBUG;
+      st = rch_compile_ex(m, t, p, RCH_RA_FAST, copts, &obj, &dl);
+      if (st != RCH_OK) {
+        size_t k;
+        for (k = 0; dl && k < rch_diag_count(dl); k++) fprintf(stderr, "rcc: %s: %s\n", rch_diag_code(dl, k), rch_diag_message(dl, k));
+        fprintf(stderr, "rcc: error: Raicho could not compile the module (status %d)\n", (int)st);
+        return 1;
+      }
+      if (c_only) {
+        const char *o = out ? out : replace_ext(base_name(inputs.d[0]), tgt.os == OS_WINDOWS ? ".obj" : ".o");
+        FILE *f = fopen(o, "wb");
+        if (!f) fatal("cannot write '%s'", o);
+        rch_obj_write(obj, write_cb, f);
+        fclose(f);
+        return rc;
+      }
+      /* executable */
+      {
+        const char *o = out ? out : (tgt.os == OS_WINDOWS ? "a.exe" : "a.out");
+        int fmt = tgt.os == OS_WINDOWS ? RCH_EXE_PE : tgt.os == OS_MACOS ? RCH_EXE_MACHO : RCH_EXE_ELF;
+        char err[512] = "";
+        FILE *f;
+        struct { char *buf; size_t len, cap; } mem = {0};
+        (void)mem;
+        if (ldflags.n) {
+          /* link through the system C compiler: write an object and let cc finish the job */
+          const char *tmpo = xfmt("%s.rcc.o", o);
+          FILE *of = fopen(tmpo, "wb");
+          char cmd[4096];
+          int k, r;
+          if (!of) fatal("cannot write '%s'", tmpo);
+          rch_obj_write(obj, write_cb, of);
+          fclose(of);
+          snprintf(cmd, sizeof cmd, "cc '%s' -o '%s'", tmpo, o);
+          for (k = 0; k < ldflags.n; k++) { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " '%s'", (char *)ldflags.d[k]); }
+          r = system(cmd);
+          remove(tmpo);
+          return r ? 1 : 0;
+        }
+        f = fopen(o, "wb");
+        if (!f) fatal("cannot write '%s'", o);
+        st = rch_obj_write_exe(obj, fmt, NULL, write_cb, f, err, sizeof err);
+        fclose(f);
+        if (st != RCH_OK) {
+          remove(o);
+          fprintf(stderr, "rcc: link error: %s\n", err[0] ? err : "built-in linker failed");
+          fprintf(stderr, "rcc: hint: use -c and link the object with your system linker, or pass -l options to link through cc\n");
+          return 1;
+        }
+#ifndef _WIN32
+        if (fmt != RCH_EXE_PE) chmod(o, 0755);
+#endif
+      }
+    }
+  }
+  return nerrors ? 1 : 0;
+}

@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -g
 RAICHO := third_party/raicho
 B ?= build
 INCDIR ?= $(CURDIR)/include
-ALL_CFLAGS := -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -I$(RAICHO)/include -DRCC_INCDIR='"$(INCDIR)"' $(CFLAGS)
+ALL_CFLAGS := -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -I$(RAICHO)/include -DRCC_INCDIR='"$(INCDIR)"' $(CFLAGS)
 SRC := $(wildcard src/*.c)
 OBJ := $(SRC:src/%.c=$(B)/%.o)
 LIB := $(RAICHO)/build/libraicho.a

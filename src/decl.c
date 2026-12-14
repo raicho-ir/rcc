@@ -1141,14 +1141,15 @@ void global_init(Obj *var, Initializer *init) {
 static bool is_function_decl(Type *t) { return unqual(t)->k == TY_FUNC; }
 
 static void parse_asm_label(VarAttr *a) {
-  while (at_kw("__asm__") || at_kw("asm") || at_kw("__asm")) {
+  for (;;) {
+    skip_attributes(a);
+    if (!(at_kw("__asm__") || at_kw("asm") || at_kw("__asm"))) break;
     adv();
     expect_p('(');
     if (tok->k == T_STR) { a->asm_name = xstrndup(tok->s + 1, (size_t)tok->len - 2); adv(); }
     while (tok->k == T_STR) adv();
     expect_p(')');
   }
-  skip_attributes(a);
 }
 
 static Obj *declare_global(const char *name, Type *ty, VarAttr *a, Loc loc) {

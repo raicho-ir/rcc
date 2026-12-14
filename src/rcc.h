@@ -78,6 +78,7 @@ void pp_init(void);
 void pp_add_include(const char *dir, int system);
 void pp_define(const char *name, const char *value);
 void pp_undef(const char *name);
+extern const char *pp_prelude;
 Tok *preprocess_file(const char *path);        /* returns token list ending in T_EOF; NULL if unreadable */
 void pp_output_text(FILE *out, Tok *t);        /* -E */
 void pp_dump_deps(FILE *out, const char *target);
