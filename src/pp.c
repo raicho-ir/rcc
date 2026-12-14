@@ -140,7 +140,6 @@ typedef struct IncDir { struct IncDir *next; const char *dir; } IncDir;
 static IncDir *inc_user, *inc_user_tail, *inc_sys, *inc_sys_tail;
 static Vec once_files;
 static Vec deps;
-static Vec pragma_once_set;
 
 void pp_add_include(const char *dir, int system) {
   IncDir *d = xmalloc(sizeof *d);
