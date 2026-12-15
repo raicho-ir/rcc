@@ -78,21 +78,23 @@ static bool ret_sret(Type *t) {
   t = unqual(t);
   if (!is_aggregate(t)) return false;
   a = agg_abi(t);
-  return !(a.kind == 1 && a.n <= 2);
+  return !(a.kind == 1 && a.n <= 4);
 }
 static rch_type ret_rtype(Type *t) {
   t = unqual(t);
-  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n <= 2) return a.t[0]; return RCH_VOID; }
+  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n <= 4) return a.t[0]; return RCH_VOID; }
   return rtype(t);
 }
 static rch_type ret_rtype2(Type *t) {
   t = unqual(t);
-  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n == 2) return a.t[1]; }
+  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n >= 2) return a.t[1]; }
   return RCH_VOID;
 }
 /* signature helper: two-register returns use sig_new2; nfixed == (size_t)-1 means not variadic */
+static unsigned ret_nextra(Type *t) { t = unqual(t); if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n >= 2 && a.n <= 4) return (unsigned)a.n - 1; } return 0; }
+static unsigned cur_nextra;
 static rch_sig mk_sig(rch_type ret, rch_type ret2, const rch_type *pt, size_t n, size_t nfixed) {
-  if (ret2 != RCH_VOID) return rch_sig_new2(M, ret, ret2, pt, n, nfixed);
+  if (ret2 != RCH_VOID) return rch_sig_new2(M, ret, ret2, cur_nextra, pt, n, nfixed);
   if (nfixed != (size_t)-1) return rch_sig_new_va(M, ret, pt, n, nfixed);
   return rch_sig_new(M, ret, pt, n);
 }
@@ -100,7 +102,7 @@ static rch_sig mk_sig(rch_type ret, rch_type ret2, const rch_type *pt, size_t n,
 static size_t abi_params(Type *ft, rch_type *out, size_t cap, size_t *nfixed_out) {
   size_t n = 0;
   Param *p;
-  if (ret_sret(ft->base)) out[n++] = RCH_PTR;
+  if (ret_sret(ft->base)) out[n++] = (rch_type)(RCH_PTR | RCH_PARAM_SRET);
   for (p = ft->params; p && n + 4 < cap; p = p->next) {
     if (n + 70 >= cap) break;
     Type *pt = unqual(p->ty);

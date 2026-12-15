@@ -47,6 +47,7 @@ check: $(B)/rcc
 	sh tests/c/run.sh
 	sh tests/cross.sh
 	sh tests/abi/run.sh
+	sh tests/abi/cross.sh
 
 clean:
 	rm -rf $(B)

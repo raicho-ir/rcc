@@ -88,6 +88,7 @@ static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va
   size_t n, nf;
   rch_type ret = ret_rtype(ft->base), ret2 = ret_rtype2(ft->base);
   (void)ok;
+  cur_nextra = ret_nextra(ft->base);
   n = abi_params(ft, pt, 250, &nf);
   if (extra_va || (ft->variadic && va_types)) {
     size_t i;
@@ -629,7 +630,7 @@ static rch_val gen_call(Node *n) {
     Type *rbt = unqual(ft->base);
     bool agg_ret = is_aggregate(rbt), sret = agg_ret && ret_sret(rbt);
     for (p = ft->params; p; p = p->next) nfixed++;
-    if (sret) { retslot = temp_agg_slot(rbt->size); evals[ne] = retslot; etys[ne++] = RCH_PTR; }
+    if (sret) { retslot = temp_agg_slot(rbt->size); evals[ne] = retslot; etys[ne++] = (rch_type)(RCH_PTR | RCH_PARAM_SRET); }
     for (k = 0; k < nargs; k++) {
       if (k == nfixed) nfx_abi = ne;
       if (is_aggregate(unqual(atys[k]))) {
@@ -646,6 +647,7 @@ static rch_val gen_call(Node *n) {
     if (nargs <= nfixed) nfx_abi = ne;
     {
       rch_type rty = ret_rtype(ft->base), rty2 = ret_rtype2(ft->base);
+      cur_nextra = ret_nextra(ft->base);
       if (ft->variadic || !ft->has_proto) {
         rch_sig sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)(ft->has_proto ? nfx_abi : ne));
         if (!ft->has_proto) sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)-1);
@@ -660,11 +662,12 @@ static rch_val gen_call(Node *n) {
       if (agg_ret) {
         if (!sret) {
           AggAbi rab = agg_abi(rbt);
-          rch_val r2v = RCH_NOVAL;
-          if (rty2 != RCH_VOID) r2v = rch_getret2(B, rty2);
+          rch_val r2v[3];
+          int q;
+          for (q = 1; q < rab.n; q++) r2v[q - 1] = rch_getret2(B, rab.t[q]);
           retslot = temp_agg_slot(rbt->size);
           rch_store(B, rty, ptr_off(retslot, rab.off[0]), r, ca(rty, 8));
-          if (rty2 != RCH_VOID) rch_store(B, rty2, ptr_off(retslot, rab.off[1]), r2v, ca(rty2, 8));
+          for (q = 1; q < rab.n; q++) rch_store(B, rab.t[q], ptr_off(retslot, rab.off[q]), r2v[q - 1], ca(rab.t[q], 8));
         }
         r = retslot;
       }
@@ -709,8 +712,10 @@ static void gen_stmt(Node *n) {
             AggAbi ab = agg_abi(rt);
             rch_memcpy(B, tmp, v, iconst(RCH_I64, rt->size));
             {
-              rch_val r0 = rch_load(B, ab.t[0], ptr_off(tmp, ab.off[0]), ca(ab.t[0], 8));
-              if (ab.n == 2) rch_setret2(B, ab.t[1], rch_load(B, ab.t[1], ptr_off(tmp, ab.off[1]), ca(ab.t[1], 8)));
+              rch_val r0 = rch_load(B, ab.t[0], ptr_off(tmp, ab.off[0]), ca(ab.t[0], 8)), rx[3];
+              int q;
+              for (q = 1; q < ab.n; q++) rx[q - 1] = rch_load(B, ab.t[q], ptr_off(tmp, ab.off[q]), ca(ab.t[q], 8));
+              for (q = 1; q < ab.n; q++) rch_setret2(B, ab.t[q], rx[q - 1]);
               rch_ret(B, r0);
             }
           }
@@ -844,7 +849,7 @@ static void gen_function(Obj *fo) {
   F = f;
   np = abi_params(ft, pt, 250, &nfixed_p);
   if (ft->variadic) { va_extras(ft, &xg, &xf); for (i = 0; i < (size_t)xg; i++) pt[np++] = RCH_I64; for (i = 0; i < (size_t)xf; i++) pt[np++] = RCH_F64; }
-  { rch_type bt[256]; size_t bi_; for (bi_ = 0; bi_ < np; bi_++) bt[bi_] = (rch_type)(pt[bi_] & 0x7f); entry = rch_block_new(f, np, bt); }
+  { rch_type bt[256]; size_t bi_; for (bi_ = 0; bi_ < np; bi_++) bt[bi_] = (rch_type)(pt[bi_] & 0x0f); entry = rch_block_new(f, np, bt); }
   begin_block(entry);
   cur_loc = (Loc){-1, 0, 0};
   {
@@ -890,8 +895,10 @@ static void gen_function(Obj *fo) {
       if (ret_rtype(rt) == RCH_VOID) rch_ret(B, RCH_NOVAL);
       else {
         rch_val tmp = temp_agg_slot(rt->size);
-        rch_val r0 = rch_load(B, ret_rtype(rt), tmp, ca(ret_rtype(rt), 8));
-        if (ret_rtype2(rt) != RCH_VOID) rch_setret2(B, ret_rtype2(rt), rch_load(B, ret_rtype2(rt), tmp, ca(ret_rtype2(rt), 8)));
+        rch_val r0 = rch_load(B, ret_rtype(rt), tmp, ca(ret_rtype(rt), 8)), rx[3];
+        unsigned q, nx = ret_nextra(rt);
+        for (q = 0; q < nx; q++) rx[q] = rch_load(B, ret_rtype2(rt), tmp, ca(ret_rtype2(rt), 8));
+        for (q = 0; q < nx; q++) rch_setret2(B, ret_rtype2(rt), rx[q]);
         rch_ret(B, r0);
       }
     }
