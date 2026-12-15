@@ -1375,7 +1375,7 @@ static void prelude_types(void) {
     e->ty = ty_int; e->name = "__vr_offs"; e->offset = 28; e->next = f;
     f = NULL;
     st->members = a; st->complete = true; st->tag = "__va_list";
-    t = st;
+    t = array_of(st, 1);
   } else if (tgt.arch == ARCH_RV64 && tgt.os == OS_LINUX) t = pointer_to(ty_void);
   else t = pointer_to(ty_char);
   s = push_sym("__builtin_va_list_t", 0);

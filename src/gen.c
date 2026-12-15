@@ -78,6 +78,8 @@ static Vec obj_done;
 static rch_sym obj_sym(Obj *o);
 static void define_global(Obj *o);
 
+static bool def_extras;
+static void va_extras(Type *ft, int *ngp, int *nfp);
 static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va_types) {
   Type *ft = unqual(fty);
   rch_type pt[256];
@@ -95,16 +97,24 @@ static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va
     for (i = 0; i < extra_va && n < 250; i++) pt[n++] = va_types[i];
     return rch_sig_new_va(M, ret, pt, n, nfixed);
   }
+  if (ft->variadic && def_extras) {
+    int xg, xf, i;
+    va_extras(ft, &xg, &xf);
+    for (i = 0; i < xg; i++) pt[n++] = RCH_I64;
+    for (i = 0; i < xf; i++) pt[n++] = RCH_F64;
+    return rch_sig_new(M, ret, pt, n);
+  }
   if (ft->variadic) return rch_sig_new_va(M, ret, pt, n, n);
   return rch_sig_new(M, ret, pt, n);
 }
 
+static rch_sig def_sig(Obj *o) { rch_sig r; def_extras = o->is_def; r = make_sig(o->ty, NULL, 0, NULL); def_extras = false; return r; }
 static const char *sym_name(Obj *o) { return o->asm_name ? o->asm_name : o->name; }
 
 static rch_sym obj_sym(Obj *o) {
   if (o->gidx < 0) {
     if (o->is_func) {
-      rch_func *f = rch_func_new(M, sym_name(o), make_sig(o->ty, NULL, 0, NULL), RCH_CC_C);
+      rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), RCH_CC_C);
       o->gidx = (int)rch_func_index(f);
       if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, 0);
       else rch_func_set_attrs(f, RCH_VIS_DEFAULT, o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0);
@@ -190,6 +200,7 @@ static void store_to(rch_val addr, Type *ty, rch_val v) {
   rch_store(B, rtype(ty), addr, v, ca(rtype(ty), algn(ty)));
 }
 
+#include "vararg.inc"
 static void copy_agg(rch_val dst, rch_val src, Type *ty) {
   int sz = unqual(ty)->size;
   if (sz) rch_memcpy(B, dst, src, iconst(RCH_I64, sz));
@@ -475,6 +486,10 @@ static rch_val gen_expr(Node *n) {
       return result;
     }
     case N_BUILTIN: return gen_builtin(n);
+    case N_VASTART: return gen_vastart(n);
+    case N_VAARG: return gen_vaarg(n);
+    case N_VACOPY: return gen_vacopy(n);
+    case N_VAEND: (void)gen_expr(n->lhs); return RCH_NOVAL;
     default:
       error_at(n->loc, "unsupported expression in code generation (kind %d)", (int)n->k);
       return RCH_NOVAL;
@@ -772,7 +787,8 @@ static void gen_function(Obj *fo) {
   Type *ft = unqual(fo->ty);
   Param *p;
   Obj *v;
-  size_t np = 0, i;
+  size_t np = 0, i, nfixed_p;
+  int xg = 0, xf = 0;
   rch_type pt[256];
   rch_func *f;
   rch_block *entry;
@@ -781,6 +797,8 @@ static void gen_function(Obj *fo) {
   f = rch_func_at(M, (size_t)fo->gidx);
   F = f;
   for (p = ft->params; p; p = p->next) pt[np++] = is_aggregate(unqual(p->ty)) ? RCH_PTR : rtype(p->ty);
+  nfixed_p = np;
+  if (ft->variadic) { va_extras(ft, &xg, &xf); for (i = 0; i < (size_t)xg; i++) pt[np++] = RCH_I64; for (i = 0; i < (size_t)xf; i++) pt[np++] = RCH_F64; }
   entry = rch_block_new(f, np, pt);
   begin_block(entry);
   cur_loc = (Loc){-1, 0, 0};
@@ -790,6 +808,7 @@ static void gen_function(Obj *fo) {
     rch_store(B, pt[i], rch_slotaddr(B, slot_of(v)), a, ca(pt[i], algn(v->ty)));
     if (v->name) rch_value_set_name(f, a, v->name);
   }
+  if (ft->variadic) va_prologue(entry, nfixed_p, xg, xf);
   set_loc(fo->loc);
   gen_stmt(fo->body);
   /* fall off the end */
