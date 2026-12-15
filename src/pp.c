@@ -185,6 +185,22 @@ static char *find_include(const char *name, bool quoted, const char *from_dir) {
   return NULL;
 }
 
+/* #include_next: continue the search after the directory that holds the current file */
+static char *find_include_next(const char *name, const char *cur_dir) {
+  IncDir *d, *list[2] = {inc_user, inc_sys};
+  bool passed = false;
+  int li;
+  char *p;
+  for (li = 0; li < 2; li++)
+    for (d = list[li]; d; d = d->next) {
+      if (!passed) { if (!strcmp(d->dir, cur_dir)) passed = true; continue; }
+      p = xfmt("%s/%s", d->dir, name);
+      if (file_exists(p)) return p;
+    }
+  if (passed) return NULL;
+  return find_include(name, false, cur_dir);
+}
+
 /* ----------------------------------------------------------- state */
 typedef struct Cond { struct Cond *next; Tok *tok; bool taken, in_else, active; } Cond;
 static Cond *conds;
@@ -759,7 +775,8 @@ static Tok *preprocess2(Tok *t) {
       char *name = include_name(&rest, t->next, &quoted);
       char *path;
       if (name) {
-        path = find_include(name, quoted, dir_of((char *)file_names.d[start->loc.file]));
+        if (is_id(t, "include_next")) path = find_include_next(name, dir_of((char *)file_names.d[start->loc.file]));
+        else path = find_include(name, quoted, dir_of((char *)file_names.d[start->loc.file]));
         if (!path) { error_at(start->loc, "'%s' file not found", name); t = rest; }
         else t = include_file(rest, path, start);
       } else t = rest;
