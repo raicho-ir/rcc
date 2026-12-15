@@ -28,6 +28,7 @@ static AggAbi agg_abi(Type *t) {
     if (sz == 1 || sz == 2 || sz == 4 || sz == 8) { a.kind = 1; a.n = 1; a.t[0] = sz == 1 ? RCH_I8 : sz == 2 ? RCH_I16 : sz == 4 ? RCH_I32 : RCH_I64; }
     return a;
   }
+  if (sz > 16 && tgt.arch == ARCH_X64) { a.kind = 2; a.n = (sz + 7) / 8; return a; } /* SysV memory class: copied into the stack argument area */
   if (sz > 16 || sz == 0) return a;
   flatten(t, 0, lf, &nl);
   if (nl > 16) return a;
@@ -77,12 +78,23 @@ static bool ret_sret(Type *t) {
   t = unqual(t);
   if (!is_aggregate(t)) return false;
   a = agg_abi(t);
-  return !(a.kind == 1 && a.n == 1);
+  return !(a.kind == 1 && a.n <= 2);
 }
 static rch_type ret_rtype(Type *t) {
   t = unqual(t);
-  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n == 1) return a.t[0]; return RCH_VOID; }
+  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n <= 2) return a.t[0]; return RCH_VOID; }
   return rtype(t);
+}
+static rch_type ret_rtype2(Type *t) {
+  t = unqual(t);
+  if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n == 2) return a.t[1]; }
+  return RCH_VOID;
+}
+/* signature helper: two-register returns use sig_new2; nfixed == (size_t)-1 means not variadic */
+static rch_sig mk_sig(rch_type ret, rch_type ret2, const rch_type *pt, size_t n, size_t nfixed) {
+  if (ret2 != RCH_VOID) return rch_sig_new2(M, ret, ret2, pt, n, nfixed);
+  if (nfixed != (size_t)-1) return rch_sig_new_va(M, ret, pt, n, nfixed);
+  return rch_sig_new(M, ret, pt, n);
 }
 /* register type list of the declared parameters (sret pointer first); returns the count */
 static size_t abi_params(Type *ft, rch_type *out, size_t cap, size_t *nfixed_out) {
@@ -90,10 +102,12 @@ static size_t abi_params(Type *ft, rch_type *out, size_t cap, size_t *nfixed_out
   Param *p;
   if (ret_sret(ft->base)) out[n++] = RCH_PTR;
   for (p = ft->params; p && n + 4 < cap; p = p->next) {
+    if (n + 70 >= cap) break;
     Type *pt = unqual(p->ty);
     if (is_aggregate(pt)) {
       AggAbi a = agg_abi(pt);
       if (a.kind == 0) out[n++] = RCH_PTR;
+      else if (a.kind == 2) { int i; for (i = 0; i < a.n && n < cap; i++) out[n++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK); }
       else { int i; for (i = 0; i < a.n; i++) out[n++] = a.t[i]; }
     } else out[n++] = rtype(pt);
   }

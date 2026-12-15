@@ -16,6 +16,7 @@ static void va_count_fixed(Type *ft) {
   va_fgp = va_ffp = va_fstk = 0;
   for (i = 0; i < n; i++) {
     bool fl = pt[i] == RCH_F32 || pt[i] == RCH_F64;
+    if (pt[i] & RCH_PARAM_STACK) { va_fstk++; continue; }
     if (mode == VA_WIN) { if (i < 4) va_fgp++; else va_fstk++; continue; }
     if (mode == VA_APPLE) { va_fstk++; continue; }
     if (fl && va_ffp < fmax) { va_ffp++; continue; }

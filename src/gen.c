@@ -86,23 +86,23 @@ static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va
   Type *ft = unqual(fty);
   rch_type pt[256];
   size_t n, nf;
-  rch_type ret = ret_rtype(ft->base);
+  rch_type ret = ret_rtype(ft->base), ret2 = ret_rtype2(ft->base);
   (void)ok;
   n = abi_params(ft, pt, 250, &nf);
   if (extra_va || (ft->variadic && va_types)) {
     size_t i;
     for (i = 0; i < extra_va && n < 250; i++) pt[n++] = va_types[i];
-    return rch_sig_new_va(M, ret, pt, n, nf);
+    return mk_sig(ret, ret2, pt, n, nf);
   }
   if (ft->variadic && def_extras) {
     int xg, xf, i;
     va_extras(ft, &xg, &xf);
     for (i = 0; i < xg; i++) pt[n++] = RCH_I64;
     for (i = 0; i < xf; i++) pt[n++] = RCH_F64;
-    return rch_sig_new(M, ret, pt, n);
+    return mk_sig(ret, ret2, pt, n, (size_t)-1);
   }
-  if (ft->variadic) return rch_sig_new_va(M, ret, pt, n, n);
-  return rch_sig_new(M, ret, pt, n);
+  if (ft->variadic) return mk_sig(ret, ret2, pt, n, n);
+  return mk_sig(ret, ret2, pt, n, (size_t)-1);
 }
 
 static rch_sig def_sig(Obj *o) { rch_sig r; def_extras = o->is_def; r = make_sig(o->ty, NULL, 0, NULL); def_extras = false; return r; }
@@ -638,26 +638,34 @@ static rch_val gen_call(Node *n) {
         rch_val tmp = temp_agg_slot(at->size);
         rch_memcpy(B, tmp, vals[k], iconst(RCH_I64, at->size));
         if (ab.kind == 0) { evals[ne] = tmp; etys[ne++] = RCH_PTR; }
+        else if (ab.kind == 2) { int q; for (q = 0; q < ab.n && ne < 240; q++) { evals[ne] = rch_load(B, RCH_I64, ptr_off(tmp, 8 * q), 3); etys[ne++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK); } }
         else { int q; for (q = 0; q < ab.n; q++) { evals[ne] = rch_load(B, ab.t[q], ptr_off(tmp, ab.off[q]), ca(ab.t[q], 8)); etys[ne++] = ab.t[q]; } }
       } else { evals[ne] = vals[k]; etys[ne++] = tys[k]; }
       if (ne > 240) { error_at(n->loc, "too many arguments"); return RCH_NOVAL; }
     }
     if (nargs <= nfixed) nfx_abi = ne;
     {
-      rch_type rty = ret_rtype(ft->base);
+      rch_type rty = ret_rtype(ft->base), rty2 = ret_rtype2(ft->base);
       if (ft->variadic || !ft->has_proto) {
-        rch_sig sg = rch_sig_new_va(M, rty, etys, (size_t)ne, (size_t)(ft->has_proto ? nfx_abi : ne));
-        if (!ft->has_proto) sg = rch_sig_new(M, rty, etys, (size_t)ne);
+        rch_sig sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)(ft->has_proto ? nfx_abi : ne));
+        if (!ft->has_proto) sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)-1);
         if (direct) fnv = rch_globaladdr(B, obj_sym(fo));
         r = rch_call_indirect(B, fnv, sg, evals, (size_t)ne);
       } else if (direct) {
         r = rch_call(B, (uint32_t)(obj_sym(fo) & 0x7fffffffu), evals, (size_t)ne);
       } else {
-        rch_sig sg = rch_sig_new(M, rty, etys, (size_t)ne);
+        rch_sig sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)-1);
         r = rch_call_indirect(B, fnv, sg, evals, (size_t)ne);
       }
       if (agg_ret) {
-        if (!sret) { retslot = temp_agg_slot(rbt->size); rch_store(B, rty, retslot, r, ca(rty, 8)); }
+        if (!sret) {
+          AggAbi rab = agg_abi(rbt);
+          rch_val r2v = RCH_NOVAL;
+          if (rty2 != RCH_VOID) r2v = rch_getret2(B, rty2);
+          retslot = temp_agg_slot(rbt->size);
+          rch_store(B, rty, ptr_off(retslot, rab.off[0]), r, ca(rty, 8));
+          if (rty2 != RCH_VOID) rch_store(B, rty2, ptr_off(retslot, rab.off[1]), r2v, ca(rty2, 8));
+        }
         r = retslot;
       }
     }
@@ -696,7 +704,16 @@ static void gen_stmt(Node *n) {
         rch_val v = n->lhs->k == N_CALL ? gen_call(n->lhs) : gen_expr(n->lhs);
         if (is_aggregate(rt)) {
           if (sret_slot >= 0) { rch_val d = rch_load(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sret_slot), 3); rch_memcpy(B, d, v, iconst(RCH_I64, rt->size)); rch_ret(B, RCH_NOVAL); }
-          else { rch_val tmp = temp_agg_slot(rt->size); AggAbi ab = agg_abi(rt); rch_memcpy(B, tmp, v, iconst(RCH_I64, rt->size)); rch_ret(B, rch_load(B, ab.t[0], tmp, ca(ab.t[0], 8))); }
+          else {
+            rch_val tmp = temp_agg_slot(rt->size);
+            AggAbi ab = agg_abi(rt);
+            rch_memcpy(B, tmp, v, iconst(RCH_I64, rt->size));
+            {
+              rch_val r0 = rch_load(B, ab.t[0], ptr_off(tmp, ab.off[0]), ca(ab.t[0], 8));
+              if (ab.n == 2) rch_setret2(B, ab.t[1], rch_load(B, ab.t[1], ptr_off(tmp, ab.off[1]), ca(ab.t[1], 8)));
+              rch_ret(B, r0);
+            }
+          }
         } else rch_ret(B, v);
       }
       start_dead();
@@ -827,7 +844,7 @@ static void gen_function(Obj *fo) {
   F = f;
   np = abi_params(ft, pt, 250, &nfixed_p);
   if (ft->variadic) { va_extras(ft, &xg, &xf); for (i = 0; i < (size_t)xg; i++) pt[np++] = RCH_I64; for (i = 0; i < (size_t)xf; i++) pt[np++] = RCH_F64; }
-  entry = rch_block_new(f, np, pt);
+  { rch_type bt[256]; size_t bi_; for (bi_ = 0; bi_ < np; bi_++) bt[bi_] = (rch_type)(pt[bi_] & 0x7f); entry = rch_block_new(f, np, bt); }
   begin_block(entry);
   cur_loc = (Loc){-1, 0, 0};
   {
@@ -843,7 +860,12 @@ static void gen_function(Obj *fo) {
         AggAbi ab = agg_abi(vt);
         rch_val dst = rch_slotaddr(B, slot_of(v));
         if (ab.kind == 0) rch_memcpy(B, dst, rch_block_arg(entry, ai++), iconst(RCH_I64, vt->size));
-        else {
+        else if (ab.kind == 2) {
+          rch_val tmp = temp_agg_slot(vt->size);
+          int k;
+          for (k = 0; k < ab.n; k++) rch_store(B, RCH_I64, ptr_off(tmp, 8 * k), rch_block_arg(entry, ai++), 3);
+          rch_memcpy(B, dst, tmp, iconst(RCH_I64, vt->size));
+        } else {
           rch_val tmp = temp_agg_slot(vt->size);
           int k;
           for (k = 0; k < ab.n; k++) rch_store(B, ab.t[k], ptr_off(tmp, ab.off[k]), rch_block_arg(entry, ai++), ca(ab.t[k], 8));
@@ -864,7 +886,15 @@ static void gen_function(Obj *fo) {
   {
     Type *rt = unqual(ft->base);
     if (rt->k == TY_VOID) rch_ret(B, RCH_NOVAL);
-    else if (is_aggregate(rt)) { if (ret_rtype(rt) == RCH_VOID) rch_ret(B, RCH_NOVAL); else rch_ret(B, rch_load(B, ret_rtype(rt), temp_agg_slot(rt->size), ca(ret_rtype(rt), 8))); }
+    else if (is_aggregate(rt)) {
+      if (ret_rtype(rt) == RCH_VOID) rch_ret(B, RCH_NOVAL);
+      else {
+        rch_val tmp = temp_agg_slot(rt->size);
+        rch_val r0 = rch_load(B, ret_rtype(rt), tmp, ca(ret_rtype(rt), 8));
+        if (ret_rtype2(rt) != RCH_VOID) rch_setret2(B, ret_rtype2(rt), rch_load(B, ret_rtype2(rt), tmp, ca(ret_rtype2(rt), 8)));
+        rch_ret(B, r0);
+      }
+    }
     else if (is_flonum(rt)) rch_ret(B, rch_fconst(B, rtype(rt), 0.0));
     else if (rt->k == TY_PTR) rch_ret(B, rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, iconst(RCH_I64, 0)));
     else rch_ret(B, iconst(rtype(rt), 0));

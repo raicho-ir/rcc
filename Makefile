@@ -46,6 +46,7 @@ $(B)/rcc: $(OBJ) $(LIB)
 check: $(B)/rcc
 	sh tests/c/run.sh
 	sh tests/cross.sh
+	sh tests/abi/run.sh
 
 clean:
 	rm -rf $(B)
