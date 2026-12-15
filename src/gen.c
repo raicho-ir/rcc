@@ -79,6 +79,7 @@ static rch_sym obj_sym(Obj *o);
 static void define_global(Obj *o);
 
 #include "abi.inc"
+static int sret_slot = -1;
 static bool def_extras;
 static void va_extras(Type *ft, int *ngp, int *nfp);
 static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va_types) {
@@ -578,6 +579,7 @@ static rch_val gen_call(Node *n) {
   bool direct = false;
   Obj *fo = NULL;
   rch_type tys[256];
+  Type *atys[256];
   set_loc(n->loc);
   if (callee->k == N_ADDR && callee->lhs->k == N_VAR && callee->lhs->var->is_func) { direct = true; fo = callee->lhs->var; }
   /* evaluate arguments left to right, holding earlier values across control flow */
@@ -604,7 +606,7 @@ static rch_val gen_call(Node *n) {
         for (j = 0; j < cnt; j++) {
           Node *an = arr[j];
           rch_val v = gen_expr(an);
-          if (is_aggregate(unqual(an->ty))) { error_at(an->loc, "passing a struct by value is not supported yet"); }
+          atys[nargs] = an->ty;
           tys[nargs] = rtype(an->ty);
           if (is_agg_or_arr(an->ty)) tys[nargs] = RCH_PTR;
           vals[nargs] = v;
@@ -617,22 +619,47 @@ static rch_val gen_call(Node *n) {
       }
     }
   }
-  if (is_aggregate(unqual(ft->base))) { error_at(n->loc, "returning a struct by value is not supported yet"); return RCH_NOVAL; }
   {
-    rch_val r;
-    int nfixed = 0;
+    rch_val r, retslot = RCH_NOVAL;
+    int nfixed = 0, nfx_abi = 0, k;
     Param *p;
+    rch_val evals[256];
+    rch_type etys[256];
+    int ne = 0;
+    Type *rbt = unqual(ft->base);
+    bool agg_ret = is_aggregate(rbt), sret = agg_ret && ret_sret(rbt);
     for (p = ft->params; p; p = p->next) nfixed++;
-    if (ft->variadic || !ft->has_proto) {
-      rch_sig sg = rch_sig_new_va(M, rtype(ft->base), tys, (size_t)nargs, (size_t)(ft->has_proto ? nfixed : nargs));
-      if (!ft->has_proto) sg = rch_sig_new(M, rtype(ft->base), tys, (size_t)nargs);
-      if (direct) fnv = rch_globaladdr(B, obj_sym(fo));
-      r = rch_call_indirect(B, fnv, sg, vals, (size_t)nargs);
-    } else if (direct) {
-      r = rch_call(B, (uint32_t)(obj_sym(fo) & 0x7fffffffu), vals, (size_t)nargs);
-    } else {
-      rch_sig sg = rch_sig_new(M, rtype(ft->base), tys, (size_t)nargs);
-      r = rch_call_indirect(B, fnv, sg, vals, (size_t)nargs);
+    if (sret) { retslot = temp_agg_slot(rbt->size); evals[ne] = retslot; etys[ne++] = RCH_PTR; }
+    for (k = 0; k < nargs; k++) {
+      if (k == nfixed) nfx_abi = ne;
+      if (is_aggregate(unqual(atys[k]))) {
+        Type *at = unqual(atys[k]);
+        AggAbi ab = agg_abi(at);
+        rch_val tmp = temp_agg_slot(at->size);
+        rch_memcpy(B, tmp, vals[k], iconst(RCH_I64, at->size));
+        if (ab.kind == 0) { evals[ne] = tmp; etys[ne++] = RCH_PTR; }
+        else { int q; for (q = 0; q < ab.n; q++) { evals[ne] = rch_load(B, ab.t[q], ptr_off(tmp, ab.off[q]), ca(ab.t[q], 8)); etys[ne++] = ab.t[q]; } }
+      } else { evals[ne] = vals[k]; etys[ne++] = tys[k]; }
+      if (ne > 240) { error_at(n->loc, "too many arguments"); return RCH_NOVAL; }
+    }
+    if (nargs <= nfixed) nfx_abi = ne;
+    {
+      rch_type rty = ret_rtype(ft->base);
+      if (ft->variadic || !ft->has_proto) {
+        rch_sig sg = rch_sig_new_va(M, rty, etys, (size_t)ne, (size_t)(ft->has_proto ? nfx_abi : ne));
+        if (!ft->has_proto) sg = rch_sig_new(M, rty, etys, (size_t)ne);
+        if (direct) fnv = rch_globaladdr(B, obj_sym(fo));
+        r = rch_call_indirect(B, fnv, sg, evals, (size_t)ne);
+      } else if (direct) {
+        r = rch_call(B, (uint32_t)(obj_sym(fo) & 0x7fffffffu), evals, (size_t)ne);
+      } else {
+        rch_sig sg = rch_sig_new(M, rty, etys, (size_t)ne);
+        r = rch_call_indirect(B, fnv, sg, evals, (size_t)ne);
+      }
+      if (agg_ret) {
+        if (!sret) { retslot = temp_agg_slot(rbt->size); rch_store(B, rty, retslot, r, ca(rty, 8)); }
+        r = retslot;
+      }
     }
     if (ft->base && unqual(ft->base)->k == TY_BOOL) { /* normalise */ }
     if (fo && fo->is_noreturn) { rch_unreachable(B); start_dead(); }
@@ -664,7 +691,14 @@ static void gen_stmt(Node *n) {
     case N_RETURN: {
       if (!n->lhs) rch_ret(B, RCH_NOVAL);
       else if (unqual(FN->ty)->base && unqual(unqual(FN->ty)->base)->k == TY_VOID) { gen_expr(n->lhs); rch_ret(B, RCH_NOVAL); }
-      else { rch_val v = n->lhs->k == N_CALL ? gen_call(n->lhs) : gen_expr(n->lhs); rch_ret(B, v); }
+      else {
+        Type *rt = unqual(unqual(FN->ty)->base);
+        rch_val v = n->lhs->k == N_CALL ? gen_call(n->lhs) : gen_expr(n->lhs);
+        if (is_aggregate(rt)) {
+          if (sret_slot >= 0) { rch_val d = rch_load(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sret_slot), 3); rch_memcpy(B, d, v, iconst(RCH_I64, rt->size)); rch_ret(B, RCH_NOVAL); }
+          else { rch_val tmp = temp_agg_slot(rt->size); AggAbi ab = agg_abi(rt); rch_memcpy(B, tmp, v, iconst(RCH_I64, rt->size)); rch_ret(B, rch_load(B, ab.t[0], tmp, ca(ab.t[0], 8))); }
+        } else rch_ret(B, v);
+      }
       start_dead();
       return;
     }
@@ -781,7 +815,6 @@ static rch_val gen_expr_wrap(Node *n) {
 
 static void gen_function(Obj *fo) {
   Type *ft = unqual(fo->ty);
-  Param *p;
   Obj *v;
   size_t np = 0, i, nfixed_p;
   int xg = 0, xf = 0;
@@ -792,17 +825,37 @@ static void gen_function(Obj *fo) {
   (void)obj_sym(fo);
   f = rch_func_at(M, (size_t)fo->gidx);
   F = f;
-  for (p = ft->params; p; p = p->next) pt[np++] = is_aggregate(unqual(p->ty)) ? RCH_PTR : rtype(p->ty);
-  nfixed_p = np;
+  np = abi_params(ft, pt, 250, &nfixed_p);
   if (ft->variadic) { va_extras(ft, &xg, &xf); for (i = 0; i < (size_t)xg; i++) pt[np++] = RCH_I64; for (i = 0; i < (size_t)xf; i++) pt[np++] = RCH_F64; }
   entry = rch_block_new(f, np, pt);
   begin_block(entry);
   cur_loc = (Loc){-1, 0, 0};
-  for (v = fo->params, i = 0; v; v = v->next_param, i++) {
-    rch_val a = rch_block_arg(entry, i);
-    if (is_aggregate(unqual(v->ty))) { error_at(v->loc, "struct parameters are not supported yet"); continue; }
-    rch_store(B, pt[i], rch_slotaddr(B, slot_of(v)), a, ca(pt[i], algn(v->ty)));
-    if (v->name) rch_value_set_name(f, a, v->name);
+  {
+    size_t ai = 0;
+    sret_slot = -1;
+    if (ret_sret(ft->base)) {
+      sret_slot = (int)rch_func_slot_new(F, 8, 8);
+      rch_store(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sret_slot), rch_block_arg(entry, ai++), 3);
+    }
+    for (v = fo->params; v; v = v->next_param) {
+      Type *vt = unqual(v->ty);
+      if (is_aggregate(vt)) {
+        AggAbi ab = agg_abi(vt);
+        rch_val dst = rch_slotaddr(B, slot_of(v));
+        if (ab.kind == 0) rch_memcpy(B, dst, rch_block_arg(entry, ai++), iconst(RCH_I64, vt->size));
+        else {
+          rch_val tmp = temp_agg_slot(vt->size);
+          int k;
+          for (k = 0; k < ab.n; k++) rch_store(B, ab.t[k], ptr_off(tmp, ab.off[k]), rch_block_arg(entry, ai++), ca(ab.t[k], 8));
+          rch_memcpy(B, dst, tmp, iconst(RCH_I64, vt->size));
+        }
+      } else {
+        rch_val a = rch_block_arg(entry, ai++);
+        rch_type t = rtype(vt);
+        rch_store(B, t, rch_slotaddr(B, slot_of(v)), a, ca(t, algn(v->ty)));
+        if (v->name) rch_value_set_name(f, a, v->name);
+      }
+    }
   }
   if (ft->variadic) va_prologue(entry, nfixed_p, xg, xf);
   set_loc(fo->loc);
@@ -811,7 +864,7 @@ static void gen_function(Obj *fo) {
   {
     Type *rt = unqual(ft->base);
     if (rt->k == TY_VOID) rch_ret(B, RCH_NOVAL);
-    else if (is_aggregate(rt)) rch_unreachable(B);
+    else if (is_aggregate(rt)) { if (ret_rtype(rt) == RCH_VOID) rch_ret(B, RCH_NOVAL); else rch_ret(B, rch_load(B, ret_rtype(rt), temp_agg_slot(rt->size), ca(ret_rtype(rt), 8))); }
     else if (is_flonum(rt)) rch_ret(B, rch_fconst(B, rtype(rt), 0.0));
     else if (rt->k == TY_PTR) rch_ret(B, rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, iconst(RCH_I64, 0)));
     else rch_ret(B, iconst(rtype(rt), 0));
