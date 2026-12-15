@@ -79,6 +79,7 @@ static rch_sym obj_sym(Obj *o);
 static void define_global(Obj *o);
 
 #include "abi.inc"
+void gen_reset(void) { obj_done.n = 0; M = NULL; F = NULL; B = NULL; BLK = NULL; FN = NULL; }
 static int sret_slot = -1;
 static bool def_extras;
 static void va_extras(Type *ft, int *ngp, int *nfp);

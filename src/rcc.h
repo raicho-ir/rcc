@@ -75,6 +75,9 @@ const char *tok_str(Tok *t);   /* spelling as a C string */
 
 /* ------------------------------------------------------ preprocessor */
 void pp_init(void);
+void pp_reset(void);
+void decl_reset(void);
+void gen_reset(void);
 void pp_add_include(const char *dir, int system);
 void pp_define(const char *name, const char *value);
 void pp_undef(const char *name);

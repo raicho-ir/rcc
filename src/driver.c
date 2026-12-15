@@ -174,9 +174,26 @@ static const char *base_name(const char *path) { const char *s = strrchr(path, '
 
 static bool ends_with(const char *s, const char *suf) { size_t a = strlen(s), b = strlen(suf); return a >= b && !strcmp(s + a - b, suf); }
 
+static Vec *g_defs;
+static int units_compiled;
+static void setup_macros(void) {
+  int i;
+  predefined();
+  for (i = 0; i < g_defs->n; i++) {
+    const char *d = g_defs->d[i];
+    if (d[0] == 'D') {
+      char *eq = strchr(d + 1, '=');
+      if (eq) { char *name = xstrndup(d + 1, (size_t)(eq - d - 1)); pp_define(name, eq + 1); }
+      else pp_define(d + 1, "1");
+    } else pp_undef(d + 1);
+  }
+}
+
 static rch_module *compile_c(const char *path, bool dump_pp, FILE *ppout, const char *dep_target, bool deps_only) {
-  Tok *t = preprocess_file(path);
+  Tok *t;
   rch_module *m;
+  if (units_compiled++) { pp_reset(); decl_reset(); gen_reset(); setup_macros(); nerrors = 0; }
+  t = preprocess_file(path);
   if (!t) { fprintf(stderr, "rcc: error: cannot read '%s': %s\n", path, strerror(errno)); return NULL; }
   if (nerrors) return NULL;
   if (deps_only) { pp_dump_deps(stdout, dep_target); return NULL; }
@@ -186,6 +203,28 @@ static rch_module *compile_c(const char *path, bool dump_pp, FILE *ppout, const 
   m = codegen_unit(path, opt_debug);
   if (nerrors) return NULL;
   return m;
+}
+
+/* link through the system C compiler: write an object and let cc finish the job */
+static int system_link(rch_obj *obj, const char *o, Vec *ldflags) {
+  const char *tmpo = xfmt("%s.rcc.o", o);
+  const char *cands[] = {getenv("CC"), "cc", "gcc", "clang", NULL};
+  FILE *of = fopen(tmpo, "wb");
+  int ci, k;
+  if (!of) fatal("cannot write '%s'", tmpo);
+  rch_obj_write(obj, write_cb, of);
+  fclose(of);
+  for (ci = 0; ci < 4; ci++) {
+    char cmd[4096];
+    int r;
+    if (!cands[ci] || !cands[ci][0]) continue;
+    snprintf(cmd, sizeof cmd, "%s '%s' -o '%s'%s", cands[ci], tmpo, o, ldflags->n ? "" : " -lm 2>/dev/null");
+    for (k = 0; k < ldflags->n; k++) { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " '%s'", (char *)ldflags->d[k]); }
+    r = system(cmd);
+    if (r == 0) { remove(tmpo); return 0; }
+  }
+  remove(tmpo);
+  return 1;
 }
 
 int rcc_main(int argc, char **argv) {
@@ -233,22 +272,34 @@ int rcc_main(int argc, char **argv) {
     if (!strncmp(a, "-l", 2)) { VPUSH(ldflags, a); continue; }
     if (!strncmp(a, "-L", 2)) { VPUSH(ldflags, a); continue; }
     if (a[0] == '-' && a[1]) { fprintf(stderr, "rcc: warning: unknown option '%s' ignored\n", a); continue; }
+    if (ends_with(a, ".o") || ends_with(a, ".obj") || ends_with(a, ".a") || ends_with(a, ".lib") || ends_with(a, ".so") || ends_with(a, ".dll") || ends_with(a, ".dylib")) { VPUSH(ldflags, a); continue; }
     VPUSH(inputs, a);
   }
   if (!inputs.n) { usage(); return 1; }
+  if (c_only && inputs.n > 1) {
+    /* one object per source file */
+    int rc = 0;
+    for (i = 0; i < inputs.n; i++) {
+      char **av = xmalloc(sizeof(char *) * (size_t)(argc + 1));
+      int k, n = 0, j;
+      for (k = 0; k < argc; k++) {
+        bool is_input = false;
+        for (j = 0; j < inputs.n; j++) if (argv[k] == inputs.d[j]) is_input = true;
+        if (is_input && argv[k] != inputs.d[i]) continue;
+        if (out && !strcmp(argv[k], "-o")) { k++; continue; }
+        av[n++] = argv[k];
+      }
+      av[n] = NULL;
+      rc |= rcc_main(n, av);
+    }
+    return rc;
+  }
 
   set_target(target ? target : host_target());
   types_init();
+  g_defs = &defs;
   pp_init();
-  predefined();
-  for (i = 0; i < defs.n; i++) {
-    const char *d = defs.d[i];
-    if (d[0] == 'D') {
-      char *eq = strchr(d + 1, '=');
-      if (eq) { char *name = xstrndup(d + 1, (size_t)(eq - d - 1)); pp_define(name, eq + 1); }
-      else pp_define(d + 1, "1");
-    } else pp_undef(d + 1);
-  }
+  setup_macros();
   /* include directories */
   for (i = 0; i < ipaths.n; i++) pp_add_include(ipaths.d[i], 0);
   for (i = 0; i < spaths.n; i++) pp_add_include(spaths.d[i], 1);
@@ -366,29 +417,20 @@ int rcc_main(int argc, char **argv) {
         FILE *f;
         struct { char *buf; size_t len, cap; } mem = {0};
         (void)mem;
-        if (ldflags.n) {
-          /* link through the system C compiler: write an object and let cc finish the job */
-          const char *tmpo = xfmt("%s.rcc.o", o);
-          FILE *of = fopen(tmpo, "wb");
-          char cmd[4096];
-          int k, r;
-          if (!of) fatal("cannot write '%s'", tmpo);
-          rch_obj_write(obj, write_cb, of);
-          fclose(of);
-          snprintf(cmd, sizeof cmd, "cc '%s' -o '%s'", tmpo, o);
-          for (k = 0; k < ldflags.n; k++) { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " '%s'", (char *)ldflags.d[k]); }
-          r = system(cmd);
-          remove(tmpo);
-          return r ? 1 : 0;
-        }
+        if (ldflags.n) return system_link(obj, o, &ldflags);
         f = fopen(o, "wb");
         if (!f) fatal("cannot write '%s'", o);
         st = rch_obj_write_exe(obj, fmt, NULL, write_cb, f, err, sizeof err);
         fclose(f);
         if (st != RCH_OK) {
           remove(o);
+          if (!target) { /* undefined symbols (libc, ...): finish with the system toolchain */
+            Vec none = {0};
+            int r = system_link(obj, o, &none);
+            if (r == 0) return 0;
+          }
           fprintf(stderr, "rcc: link error: %s\n", err[0] ? err : "built-in linker failed");
-          fprintf(stderr, "rcc: hint: use -c and link the object with your system linker, or pass -l options to link through cc\n");
+          fprintf(stderr, "rcc: hint: use -c and link the object with your system linker\n");
           return 1;
         }
 #ifndef _WIN32

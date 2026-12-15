@@ -75,6 +75,13 @@ void leave_scope(void) {
 
 /* ---------------------------------------------------------- objects */
 static int anon_counter;
+void decl_reset(void) {
+  memset(symtab, 0, sizeof symtab);
+  scope_stack.n = 0;
+  scope_marks.n = 0;
+  memset(&unit, 0, sizeof unit);
+  cur_fn = NULL; cur_switch = NULL; scope_depth = 0; anon_counter = 0; vla_decls = 0;
+}
 int new_label_id(void) { return anon_counter++; }
 
 Obj *new_lvar(const char *name, Type *ty, Loc loc) {

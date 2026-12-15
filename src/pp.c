@@ -880,6 +880,17 @@ void pp_init(void) {
 
 const char *pp_prelude;
 
+/* forget macros and per-unit state; include directories stay */
+void pp_reset(void) {
+  memset(mtab, 0, sizeof mtab);
+  once_files.n = 0;
+  deps.n = 0;
+  conds = NULL;
+  counter_val = 0;
+  incl_depth = 0;
+  pp_init();
+}
+
 Tok *preprocess_file(const char *path) {
   size_t len;
   char *src = read_file(path, &len);
