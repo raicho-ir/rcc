@@ -335,7 +335,7 @@ static Type *array_dims(Type *ty) {
           /* try to evaluate quietly */
           FILE *devnull = NULL;
           (void)devnull;
-          { int before = nerrors; v = const_eval(x); if (nerrors != before) { nerrors = saved; ok = false; } }
+          { int before = nerrors; quiet_errors++; v = const_eval(x); quiet_errors--; if (nerrors != before) { nerrors = saved; ok = false; } }
         }
       }
       if (!ok) { vla = e; v = 0; }
@@ -343,7 +343,12 @@ static Type *array_dims(Type *ty) {
     }
   }
   ty = type_suffix(ty);
-  if (vla) { Type *t = array_of(ty, 0); t->vla_len = vla; error_at(vla->loc, "variable length arrays are not supported"); return t; }
+  if (vla) {
+    Type *t = array_of(ty, 0);
+    if (unqual(ty)->k == TY_ARRAY && (unqual(ty)->vla_len || unqual(ty)->len < 0)) error_at(vla->loc, "only the outermost array dimension may be variable");
+    t->vla_len = vla;
+    return t;
+  }
   if (len < 0) error_at(tok->loc, "array size is negative");
   if (unqual(ty)->size == 0 && !(unqual(ty)->k == TY_ARRAY) && unqual(ty)->k != TY_VOID && !(is_aggregate(unqual(ty)) && !unqual(ty)->complete))
     error_at(tok->loc, "array of incomplete or zero-sized elements");
@@ -1192,6 +1197,7 @@ static Obj *declare_global(const char *name, Type *ty, VarAttr *a, Loc loc) {
 
 static Node *function_def(Obj *fn, Type *fty, Loc loc);
 
+int vla_decls;
 static Node *block_declaration(Type *base, VarAttr *attr) {
   Node head = {0}, *cur = &head;
   bool first = true;
@@ -1248,7 +1254,18 @@ static Node *block_declaration(Type *base, VarAttr *attr) {
     }
     if (unqual(ty)->k == TY_VOID) { error_at(nl, "variable '%s' has void type", name); continue; }
     if (is_aggregate(unqual(ty)) && !unqual(ty)->complete && !at_p('=')) { error_at(nl, "variable '%s' has incomplete type", name); }
-    {
+    if (unqual(ty)->k == TY_ARRAY && unqual(ty)->vla_len && unqual(ty)->len != -2) {
+      Obj *v = new_lvar(name, ty, nl), *lenv = new_lvar("<vla-len>", size_t_ty(), nl);
+      Node *st = new_node(N_VLADECL, nl);
+      if (at_p('=')) error_at(nl, "variable length array may not be initialized");
+      st->var = v;
+      st->lhs = new_cast(rvalue(unqual(ty)->vla_len), size_t_ty());
+      st->rhs = new_var_node(lenv, nl);
+      unqual(ty)->vla_len = new_var_node(lenv, nl);
+      unqual(ty)->len = -2;
+      vla_decls++;
+      cur = cur->next = st;
+    } else {
       Obj *v = new_lvar(name, ty, nl);
       if (da.align) v->user_align = da.align;
       if (at_p('=')) {

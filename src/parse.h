@@ -20,6 +20,8 @@ _Noreturn void parse_fail(void);
 
 /* nodes */
 Node *new_node(NodeKind k, Loc loc);
+extern int vla_decls;
+extern int quiet_errors;
 Node *new_num(int64_t v, Type *ty, Loc loc);
 Node *new_long(int64_t v, Loc loc);
 Node *new_cast(Node *e, Type *to);

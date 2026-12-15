@@ -130,6 +130,7 @@ extern Type *ty_void, *ty_bool, *ty_char, *ty_schar, *ty_uchar, *ty_short, *ty_u
     *ty_long, *ty_ulong, *ty_llong, *ty_ullong, *ty_float, *ty_double, *ty_ldouble;
 void types_init(void);
 Type *new_type(int k, int size, int align);
+Type *size_t_ty(void);
 Type *pointer_to(Type *base);
 Type *array_of(Type *base, int len);
 Type *func_type(Type *ret, Param *params, bool variadic, bool has_proto);
@@ -156,7 +157,7 @@ typedef enum {
   N_ASSIGN, N_OPASSIGN, N_PREINC, N_POSTINC, N_COND, N_COMMA, N_LOGAND, N_LOGOR, N_CAST, N_STMTEXPR,
   N_VASTART, N_VAARG, N_VAEND, N_VACOPY, N_ALLOCA, N_BUILTIN,
   N_BLOCK, N_IF, N_FOR, N_DO, N_SWITCH, N_CASE, N_DEFAULT, N_BREAK, N_CONT, N_GOTO, N_LABEL, N_RETURN,
-  N_EXPR, N_NOP, N_INITVAR, N_ZERO, N_COPY_AGG
+  N_EXPR, N_NOP, N_INITVAR, N_ZERO, N_COPY_AGG, N_VLADECL
 } NodeKind;
 
 typedef enum {
@@ -182,6 +183,7 @@ struct Node {
   Node *target;          /* goto: label node; case/break: owner */
   int id;                /* label id used by codegen */
   long ival2;            /* case range upper bound */
+  bool vla_scope;        /* block declares variable length arrays: stack is restored at its end */
   bool has_cf;           /* expression contains control flow (needs spilling of siblings) */
   Type *fn_ty;           /* call: callee function type */
   int builtin;

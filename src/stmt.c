@@ -20,6 +20,7 @@ static Node *cond_of(Loc loc) {
 Node *compound_stmt(void) {
   Node *n = new_node(N_BLOCK, tok->loc);
   Node head = {0}, *cur = &head;
+  int vla_before = vla_decls;
   expect_p('{');
   enter_scope();
   while (!at_p('}') && tok->k != T_EOF) {
@@ -43,6 +44,7 @@ Node *compound_stmt(void) {
   expect_p('}');
   leave_scope();
   n->body = head.next;
+  n->vla_scope = vla_decls != vla_before;
   return n;
 }
 

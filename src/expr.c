@@ -8,7 +8,7 @@ Node *new_node(NodeKind k, Loc loc) { Node *n = xmalloc(sizeof *n); n->k = k; n-
 Node *new_num(int64_t v, Type *ty, Loc loc) { Node *n = new_node(N_NUM, loc); n->ival = v; n->ty = ty; return n; }
 Node *new_long(int64_t v, Loc loc) { return new_num(v, ty_long->size == 8 ? ty_long : ty_llong, loc); }
 
-static Type *size_t_ty(void) { return tgt.long_size == 8 ? ty_ulong : ty_ullong; }
+Type *size_t_ty(void) { return tgt.long_size == 8 ? ty_ulong : ty_ullong; }
 
 static int64_t wrap_int(int64_t v, Type *t) {
   t = unqual(t);
@@ -839,7 +839,8 @@ Node *unary_expr(void) {
     }
     if (unqual(t)->k == TY_FUNC) return new_num(1, size_t_ty(), loc);
     if (unqual(t)->k == TY_VOID) return new_num(1, size_t_ty(), loc);
-    if (unqual(t)->k == TY_ARRAY && unqual(t)->vla_len) error_at(loc, "sizeof of a variable length array is not supported");
+    if (unqual(t)->k == TY_ARRAY && unqual(t)->vla_len)
+      return new_cast(new_binary(B_MUL, new_cast(unqual(t)->vla_len, size_t_ty()), new_num(unqual(unqual(t)->base)->size, size_t_ty(), loc), loc), size_t_ty());
     if (unqual(t)->size == 0 && is_aggregate(unqual(t)) && !unqual(t)->complete) error_at(loc, "invalid application of 'sizeof' to incomplete type");
     return new_num(unqual(t)->size, size_t_ty(), loc);
   }

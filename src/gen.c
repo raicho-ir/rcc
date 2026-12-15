@@ -61,7 +61,7 @@ static rch_val ptr_off(rch_val p, int64_t off) {
 /* slots for locals */
 static uint32_t slot_of(Obj *v) {
   if (v->slot < 0) {
-    int sz = unqual(v->ty)->size;
+    int sz = (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->vla_len) ? 8 : unqual(v->ty)->size;
     int al = v->user_align > unqual(v->ty)->align ? v->user_align : unqual(v->ty)->align;
     v->slot = (int)rch_func_slot_new(F, sz > 0 ? (uint64_t)sz : 1, (uint32_t)(al > 0 ? al : 1));
   }
@@ -484,6 +484,7 @@ static rch_val gen_expr(Node *n) {
       return result;
     }
     case N_BUILTIN: return gen_builtin(n);
+    case N_ALLOCA: return rch_salloc(B, gen_expr(n->lhs));
     case N_VASTART: return gen_vastart(n);
     case N_VAARG: return gen_vaarg(n);
     case N_VACOPY: return gen_vacopy(n);
@@ -498,7 +499,10 @@ static rch_val gen_addr(Node *n) {
   switch (n->k) {
     case N_VAR: {
       Obj *v = n->var;
-      if (v->is_local && !v->is_static) return rch_slotaddr(B, slot_of(v));
+      if (v->is_local && !v->is_static) {
+        if (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->vla_len) return rch_load(B, RCH_PTR, rch_slotaddr(B, slot_of(v)), 3);
+        return rch_slotaddr(B, slot_of(v));
+      }
       return rch_globaladdr(B, obj_sym(v));
     }
     case N_DEREF: return gen_expr(n->lhs);
@@ -691,7 +695,25 @@ static void gen_stmt(Node *n) {
   set_loc(n->loc);
   switch (n->k) {
     case N_NOP: return;
-    case N_BLOCK: { Node *s; for (s = n->body; s; s = s->next) gen_stmt(s); return; }
+    case N_BLOCK: {
+      Node *s;
+      rch_val save = RCH_NOVAL;
+      int sslot = -1;
+      if (n->vla_scope) { sslot = (int)rch_func_slot_new(F, 8, 8); save = rch_ssave(B); rch_store(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sslot), save, 3); }
+      for (s = n->body; s; s = s->next) gen_stmt(s);
+      if (sslot >= 0) rch_srestore(B, rch_load(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sslot), 3));
+      return;
+    }
+    case N_VLADECL: {
+      Obj *v = n->var;
+      Type *at = unqual(v->ty);
+      rch_val len = gen_expr(n->lhs), sz, p;
+      store_to(gen_addr(n->rhs), size_t_ty(), len);
+      sz = rch_mul(B, RCH_I64, len, iconst(RCH_I64, unqual(at->base)->size));
+      p = rch_salloc(B, sz);
+      rch_store(B, RCH_PTR, rch_slotaddr(B, slot_of(v)), p, 3);
+      return;
+    }
     case N_EXPR: if (n->lhs->k == N_CALL) gen_call(n->lhs); else gen_expr(n->lhs); return;
     case N_ZERO: {
       Obj *v = n->var;

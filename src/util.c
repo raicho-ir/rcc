@@ -53,10 +53,11 @@ static void report(const char *kind, Loc l, const char *fmt, va_list ap) {
   vfprintf(stderr, fmt, ap);
   fputc('\n', stderr);
 }
+int quiet_errors;
 void error_at(Loc l, const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
-  report("error", l, fmt, ap);
+  if (!quiet_errors) report("error", l, fmt, ap);
   va_end(ap);
   nerrors++;
   if (nerrors > 50) { fprintf(stderr, "rcc: too many errors\n"); exit(1); }
