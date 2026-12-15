@@ -9,7 +9,24 @@ SRC := $(wildcard src/*.c)
 OBJ := $(SRC:src/%.c=$(B)/%.o)
 LIB := $(RAICHO)/build/libraicho.a
 
-all: $(B)/rcc
+all: $(B)/rcc libs
+
+# static libraries: librcc.a (the compiler as a library, API in api/rcc.h) and libraicho.a (the backend);
+# on Windows (or WINLIB=1) they are also provided as rcc.lib / raicho.lib
+LIBOBJ := $(filter-out $(B)/main.o,$(OBJ))
+libs: $(B)/librcc.a $(B)/libraicho.a
+$(B)/librcc.a: $(LIBOBJ)
+	rm -f $@
+	$(AR) rcs $@ $(LIBOBJ)
+$(B)/libraicho.a: $(LIB) | $(B)
+	cp $(LIB) $@
+ifneq (,$(or $(WINLIB),$(findstring Windows,$(OS))))
+libs: $(B)/rcc.lib $(B)/raicho.lib
+$(B)/rcc.lib: $(B)/librcc.a
+	cp $< $@
+$(B)/raicho.lib: $(B)/libraicho.a
+	cp $< $@
+endif
 
 $(RAICHO)/include/raicho.h:
 	git submodule update --init --recursive
@@ -17,7 +34,7 @@ $(RAICHO)/include/raicho.h:
 $(LIB): $(RAICHO)/include/raicho.h
 	$(MAKE) -C $(RAICHO) build/libraicho.a
 
-$(B)/%.o: src/%.c src/rcc.h | $(B)
+$(B)/%.o: src/%.c src/rcc.h api/rcc.h | $(B)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
 $(B):
@@ -34,4 +51,4 @@ clean:
 	rm -rf $(B)
 	-$(MAKE) -C $(RAICHO) clean
 
-.PHONY: all check clean
+.PHONY: all check clean libs

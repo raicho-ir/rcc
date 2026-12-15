@@ -10,24 +10,16 @@ static uint32_t va_save_slot;
 static bool va_has_save;
 
 static void va_count_fixed(Type *ft) {
-  Param *p;
-  int mode = va_mode(), gmax = mode == VA_WIN ? 4 : mode == VA_SYSV ? 6 : 8, fmax = mode == VA_SYSV || mode == VA_A64L ? 8 : 0;
-  int pos = 0;
+  rch_type pt[256];
+  size_t n = abi_params(ft, pt, 250, NULL), i;
+  int mode = va_mode(), gmax = mode == VA_WIN ? 4 : mode == VA_SYSV ? 6 : 8, fmax = mode == VA_SYSV || mode == VA_A64L || mode == VA_RV ? 8 : 0;
   va_fgp = va_ffp = va_fstk = 0;
-  for (p = ft->params; p; p = p->next, pos++) {
-    bool fl = !is_aggregate(unqual(p->ty)) && is_flonum(unqual(p->ty));
-    if (mode == VA_WIN) { if (pos < 4) va_fgp++; else va_fstk++; continue; }
-    if (fl && fmax) { if (va_ffp < fmax) va_ffp++; else va_fstk++; }
-    else if (mode == VA_APPLE) va_fstk++;
-    else { if (va_fgp < gmax) va_fgp++; else va_fstk++; }
-  }
-  if (mode == VA_RV) { /* LP64D: float parameters use fa0..fa7 first */
-    va_fgp = 0; va_ffp = 0; va_fstk = 0;
-    for (p = ft->params; p; p = p->next) {
-      bool fl = !is_aggregate(unqual(p->ty)) && is_flonum(unqual(p->ty));
-      if (fl) { if (va_ffp < 8) va_ffp++; else if (va_fgp < 8) va_fgp++; else va_fstk++; }
-      else { if (va_fgp < 8) va_fgp++; else va_fstk++; }
-    }
+  for (i = 0; i < n; i++) {
+    bool fl = pt[i] == RCH_F32 || pt[i] == RCH_F64;
+    if (mode == VA_WIN) { if (i < 4) va_fgp++; else va_fstk++; continue; }
+    if (mode == VA_APPLE) { va_fstk++; continue; }
+    if (fl && va_ffp < fmax) { va_ffp++; continue; }
+    if (va_fgp < gmax) va_fgp++; else va_fstk++;
   }
 }
 /* number of extra register parameters a variadic definition declares: integer, then float */

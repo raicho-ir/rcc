@@ -78,24 +78,20 @@ static Vec obj_done;
 static rch_sym obj_sym(Obj *o);
 static void define_global(Obj *o);
 
+#include "abi.inc"
 static bool def_extras;
 static void va_extras(Type *ft, int *ngp, int *nfp);
 static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va_types) {
   Type *ft = unqual(fty);
   rch_type pt[256];
-  size_t n = 0;
-  Param *p;
-  rch_type ret = rtype(ft->base);
+  size_t n, nf;
+  rch_type ret = ret_rtype(ft->base);
   (void)ok;
-  if (is_aggregate(unqual(ft->base))) { error_at(cur_loc.line ? (Loc){cur_loc.file, cur_loc.line, cur_loc.col} : (Loc){0, 0, 0}, "returning a struct by value is not supported yet"); ret = RCH_VOID; }
-  for (p = ft->params; p && n < 250; p = p->next) {
-    if (is_aggregate(unqual(p->ty))) { error_at((Loc){0, 0, 0}, "passing a struct by value is not supported yet"); pt[n++] = RCH_PTR; }
-    else pt[n++] = rtype(p->ty);
-  }
+  n = abi_params(ft, pt, 250, &nf);
   if (extra_va || (ft->variadic && va_types)) {
-    size_t nfixed = n, i;
+    size_t i;
     for (i = 0; i < extra_va && n < 250; i++) pt[n++] = va_types[i];
-    return rch_sig_new_va(M, ret, pt, n, nfixed);
+    return rch_sig_new_va(M, ret, pt, n, nf);
   }
   if (ft->variadic && def_extras) {
     int xg, xf, i;
