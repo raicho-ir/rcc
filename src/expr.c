@@ -1087,6 +1087,7 @@ Node *primary(void) {
     const char *name = tok_str(t);
     Sym *s;
     if (is_builtin_name(t)) return parse_builtin(t);
+    if (is_atomic_builtin(t)) return parse_atomic_builtin(t);
     s = find_sym(name, 0);
     if (!s) {
       if (!strcmp(name, "__func__") || !strcmp(name, "__FUNCTION__") || !strcmp(name, "__PRETTY_FUNCTION__")) {

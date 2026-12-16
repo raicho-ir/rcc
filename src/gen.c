@@ -361,6 +361,71 @@ static rch_val gen_call(Node *n);
 static void gen_call_args(Node *call, rch_val *vals, int *nvals);
 
 static rch_val gen_builtin(Node *n);
+static rch_val gen_atomic(Node *n) {
+  int op = (int)n->ival, via_ptr = (int)(n->ival2 & 2), post = (int)(n->ival2 & 1);
+  Node *a[8] = {0};
+  int na = 0, i;
+  Node *x;
+  rch_type rt;
+  rch_val p, v;
+  for (x = n->args; x && na < 8; x = x->next) a[na++] = x;
+  if (op == AT_FENCE) { rch_fence(B); return RCH_NOVAL; }
+  if (op == AT_LOCKFREE) return iconst(RCH_I8, 1);
+  rt = rtype(n->builtin_ty);
+  if (rt == RCH_PTR) rt = RCH_I64;
+  p = gen_expr(a[0]);
+  (void)i;
+  switch (op) {
+    case AT_LOAD:
+      v = rch_aload(B, rt, p);
+      if (via_ptr) { rch_store(B, rt, gen_expr(a[1]), v, ca(rt, 8)); return RCH_NOVAL; }
+      return v;
+    case AT_STORE:
+      v = via_ptr ? rch_load(B, rt, gen_expr(a[1]), ca(rt, 8)) : gen_expr(a[1]);
+      rch_astore(B, rt, p, v);
+      return RCH_NOVAL;
+    case AT_CLEAR: rch_astore(B, rt, p, iconst(rt, 0)); return RCH_NOVAL;
+    case AT_XCHG: case AT_TAS: {
+      rch_val old;
+      v = op == AT_TAS ? iconst(rt, 1) : via_ptr ? rch_load(B, rt, gen_expr(a[1]), ca(rt, 8)) : gen_expr(a[1]);
+      old = rch_armw(B, RCH_OP_ARMW_XCHG, rt, p, v);
+      if (via_ptr) { rch_store(B, rt, gen_expr(a[2]), old, ca(rt, 8)); return RCH_NOVAL; }
+      if (op == AT_TAS) return rch_ne(B, rt, old, iconst(rt, 0));
+      return old;
+    }
+    case AT_CAS_BOOL: case AT_CAS_VAL: {
+      rch_val exp, des, old, ok;
+      if (op == AT_CAS_BOOL && (n->ival2 >> 8) >= 4) { /* __atomic_compare_exchange: expected through a pointer */
+        rch_val ep = gen_expr(a[1]);
+        exp = rch_load(B, rt, ep, ca(rt, 8));
+        des = via_ptr ? rch_load(B, rt, gen_expr(a[2]), ca(rt, 8)) : gen_expr(a[2]);
+        old = rch_acas(B, rt, p, exp, des);
+        ok = rch_eq(B, rt, old, exp);
+        {
+          rch_block *fail = new_block0(), *join = new_block0();
+          rch_brif(B, ok, join, NULL, 0, fail, NULL, 0);
+          begin_block(fail);
+          rch_store(B, rt, ep, old, ca(rt, 8));
+          rch_br(B, join, NULL, 0);
+          begin_block(join);
+        }
+        return ok;
+      }
+      exp = gen_expr(a[1]);
+      des = gen_expr(a[2]);
+      old = rch_acas(B, rt, p, exp, des);
+      return op == AT_CAS_BOOL ? rch_eq(B, rt, old, exp) : old;
+    }
+    default: break;
+  }
+  v = gen_expr(a[1]);
+  {
+    rch_op o = op == AT_ADD ? RCH_OP_ARMW_ADD : op == AT_SUB ? RCH_OP_ARMW_SUB : op == AT_AND ? RCH_OP_ARMW_AND : op == AT_OR ? RCH_OP_ARMW_OR : RCH_OP_ARMW_XOR;
+    rch_val old = rch_armw(B, o, rt, p, v);
+    if (!post) return old;
+    return op == AT_ADD ? rch_add(B, rt, old, v) : op == AT_SUB ? rch_sub(B, rt, old, v) : op == AT_AND ? rch_and(B, rt, old, v) : op == AT_OR ? rch_or(B, rt, old, v) : rch_xor(B, rt, old, v);
+  }
+}
 
 static rch_val gen_expr(Node *n) {
   Type *ty = n->ty ? unqual(n->ty) : NULL;
@@ -523,6 +588,7 @@ static rch_val gen_call(Node *n);
 static rch_val gen_builtin(Node *n) {
   Type *ty = unqual(n->ty);
   switch (n->builtin) {
+    case BI_ATOMIC: return gen_atomic(n);
     case BI_UNREACHABLE: rch_unreachable(B); start_dead(); return RCH_NOVAL;
     case BI_TRAP: rch_trap(B, 1); start_dead(); return RCH_NOVAL;
     case BI_BSWAP16: case BI_BSWAP32: case BI_BSWAP64: return rch_bswap(B, rtype(ty), gen_expr(n->args));

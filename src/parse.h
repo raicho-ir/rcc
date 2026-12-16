@@ -102,6 +102,8 @@ extern Vec labels_used;
 int new_label_id(void);
 
 Node *parse_builtin(Tok *name_tok);
+bool is_atomic_builtin(Tok *t);
+Node *parse_atomic_builtin(Tok *t);
 bool is_builtin_name(Tok *t);
 Node *stmt_expr(Loc loc);
 Node *declaration_stmt(void);

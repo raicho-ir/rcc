@@ -190,6 +190,7 @@ struct Node {
   bool has_cf;           /* expression contains control flow (needs spilling of siblings) */
   Type *fn_ty;           /* call: callee function type */
   int builtin;
+  Type *builtin_ty;      /* atomics: operand type */
   void *cg;              /* codegen scratch */
 };
 
@@ -239,7 +240,9 @@ bool is_const_expr(Node *n);
 /* builtin function ids (N_BUILTIN) */
 enum { BI_UNREACHABLE = 1, BI_TRAP, BI_BSWAP16, BI_BSWAP32, BI_BSWAP64, BI_CLZ, BI_CTZ, BI_POPCOUNT, BI_FFS,
        BI_FABS, BI_SQRT, BI_FLOOR, BI_CEIL, BI_TRUNC, BI_ADD_OVF, BI_SUB_OVF, BI_MUL_OVF, BI_PREFETCH,
-       BI_RINT, BI_COPYSIGN };
+       BI_RINT, BI_COPYSIGN, BI_ATOMIC };
+/* BI_ATOMIC sub-operations (Node.ival) */
+enum { AT_LOAD = 1, AT_STORE, AT_XCHG, AT_CAS_BOOL, AT_CAS_VAL, AT_ADD, AT_SUB, AT_AND, AT_OR, AT_XOR, AT_NAND, AT_FENCE, AT_TAS, AT_CLEAR, AT_LOCKFREE };
 
 /* codegen */
 typedef struct rch_module rch_module;
