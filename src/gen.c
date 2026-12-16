@@ -875,6 +875,7 @@ static void gen_stmt(Node *n) {
       const rch_val **cargs;
       size_t *ncargs;
       rch_type ct = rtype(n->cond->ty);
+      uint64_t tmask = unqual(n->cond->ty)->size >= 8 ? ~0ull : ((1ull << (8 * unqual(n->cond->ty)->size)) - 1);
       for (i = 0; i < nc; i++) { Node *cn = n->cases.d[i]; long span = cn->ival2 - cn->ival + 1; if (span < 1 || span > 4096) { error_at(cn->loc, "case range too large"); span = 1; } total += (int)span; }
       vals = xmalloc((size_t)(total + 1) * 8);
       tg = xmalloc((size_t)(total + 1) * sizeof *tg);
@@ -886,7 +887,7 @@ static void gen_stmt(Node *n) {
         Node *cn = n->cases.d[i];
         long v;
         cn->cg = new_block0();
-        for (v = cn->ival; v <= cn->ival2 && v - cn->ival < 4096; v++) { vals[k] = (uint64_t)v; tg[k] = cn->cg; k++; }
+        for (v = cn->ival; v <= cn->ival2 && v - cn->ival < 4096; v++) { vals[k] = (uint64_t)v & tmask; tg[k] = cn->cg; k++; }
       }
       if (n->default_case) { n->default_case->cg = new_block0(); dflt = n->default_case->cg; } else dflt = end;
       rch_switch(B, ct, c, dflt, NULL, 0, (size_t)k, vals, tg, cargs, ncargs);

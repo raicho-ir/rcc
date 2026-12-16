@@ -206,7 +206,7 @@ Node *parse_builtin(Tok *name_tok) {
     e = assign_expr();
     expect_p(')');
     e = rvalue(e);
-    { int before = nerrors; Obj *l = NULL; const char *s = NULL; int sl = 0; v = const_eval2(e, &l, &s, &sl); ok = nerrors == before && !l && !s; nerrors = saved; }
+    { int before = nerrors; Obj *l = NULL; const char *s = NULL; int sl = 0; quiet_errors++; v = const_eval2(e, &l, &s, &sl); quiet_errors--; ok = nerrors == before && !l && !s; nerrors = saved; }
     (void)v;
     return new_num(ok ? 1 : 0, ty_int, loc);
   }

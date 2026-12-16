@@ -90,6 +90,7 @@ static void predefined(void) {
   def("__WINT_TYPE__", tgt.wchar_size == 2 ? "unsigned short" : "unsigned int");
   def("__CHAR16_TYPE__", "unsigned short"); def("__CHAR32_TYPE__", "unsigned int");
   def("__INT_LEAST8_TYPE__", "signed char"); def("__INT_FAST8_TYPE__", "signed char");
+  def("__USER_LABEL_PREFIX__", tgt.os == OS_MACOS ? "_" : "");
   def("__GNUC__", "4"); def("__GNUC_MINOR__", "2"); def("__GNUC_PATCHLEVEL__", "1");
   def("__VERSION__", "\"rcc 0.1\"");
   def("__OPTIMIZE__", "1");
@@ -235,21 +236,23 @@ static rch_module *compile_c(const char *path, bool dump_pp, FILE *ppout, const 
 static int system_link(rch_obj *obj, const char *o, Vec *ldflags) {
   const char *tmpo = xfmt("%s.rcc.o", o);
   const char *cands[] = {getenv("CC"), "cc", "gcc", "clang", NULL};
-  FILE *of = fopen(tmpo, "wb");
+  FILE *of = obj ? fopen(tmpo, "wb") : NULL;
   int ci, k;
-  if (!of) fatal("cannot write '%s'", tmpo);
-  rch_obj_write(obj, write_cb, of);
-  fclose(of);
+  if (obj) {
+    if (!of) fatal("cannot write '%s'", tmpo);
+    rch_obj_write(obj, write_cb, of);
+    fclose(of);
+  }
   for (ci = 0; ci < 4; ci++) {
     char cmd[4096];
     int r;
     if (!cands[ci] || !cands[ci][0]) continue;
-    snprintf(cmd, sizeof cmd, "%s '%s' -o '%s'%s", cands[ci], tmpo, o, ldflags->n ? "" : " -lm 2>/dev/null");
+    snprintf(cmd, sizeof cmd, "%s %s%s%s -o '%s'%s", cands[ci], obj ? "'" : "", obj ? tmpo : "", obj ? "'" : "", o, ldflags->n ? "" : " -lm 2>/dev/null");
     for (k = 0; k < ldflags->n; k++) { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " '%s'", (char *)ldflags->d[k]); }
     r = system(cmd);
-    if (r == 0) { remove(tmpo); return 0; }
+    if (r == 0) { if (obj) remove(tmpo); return 0; }
   }
-  remove(tmpo);
+  if (obj) remove(tmpo);
   return 1;
 }
 
@@ -302,6 +305,12 @@ int rcc_main(int argc, char **argv) {
     if (a[0] == '-' && a[1]) { fprintf(stderr, "rcc: warning: unknown option '%s' ignored\n", a); continue; }
     if (ends_with(a, ".o") || ends_with(a, ".obj") || ends_with(a, ".a") || ends_with(a, ".lib") || ends_with(a, ".so") || ends_with(a, ".dll") || ends_with(a, ".dylib")) { VPUSH(ldflags, a); continue; }
     VPUSH(inputs, a);
+  }
+  if (!inputs.n && ldflags.n && !c_only) {
+    /* only objects/libraries: hand the link to the system toolchain */
+    int has_obj = 0;
+    for (i = 0; i < ldflags.n; i++) if (((char *)ldflags.d[i])[0] != '-') has_obj = 1;
+    if (has_obj) return system_link(NULL, out ? out : "a.out", &ldflags) ? 1 : 0;
   }
   if (!inputs.n) { usage(); return 1; }
   if (c_only && inputs.n > 1) {

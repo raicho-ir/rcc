@@ -1158,7 +1158,11 @@ static void parse_asm_label(VarAttr *a) {
     if (!(at_kw("__asm__") || at_kw("asm") || at_kw("__asm"))) break;
     adv();
     expect_p('(');
-    if (tok->k == T_STR) { a->asm_name = xstrndup(tok->s + 1, (size_t)tok->len - 2); adv(); }
+    if (tok->k == T_STR) {
+      char *nm = xstrdup("");
+      while (tok->k == T_STR) { char *part = xstrndup(tok->s + 1, (size_t)tok->len - 2); nm = xfmt("%s%s", nm, part); adv(); }
+      a->asm_name = nm;
+    }
     while (tok->k == T_STR) adv();
     expect_p(')');
   }
