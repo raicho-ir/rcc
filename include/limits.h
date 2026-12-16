@@ -31,4 +31,9 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+#if defined(__has_include_next)
+#if __has_include_next(<limits.h>)
+#include_next <limits.h>
+#endif
+#endif
 #endif

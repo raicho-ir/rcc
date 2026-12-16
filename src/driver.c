@@ -174,6 +174,32 @@ static const char *base_name(const char *path) { const char *s = strrchr(path, '
 
 static bool ends_with(const char *s, const char *suf) { size_t a = strlen(s), b = strlen(suf); return a >= b && !strcmp(s + a - b, suf); }
 
+static bool nosysinc;
+/* the C library headers of the system, found where the platform keeps them */
+static void add_system_includes(void) {
+  const char *arch = tgt.arch == ARCH_X64 ? "x86_64" : tgt.arch == ARCH_A64 ? "aarch64" : "riscv64";
+  const char *host = host_target();
+  bool same_arch = !strncmp(host, arch, strlen(arch));
+  const char *cand[8];
+  int n = 0, k;
+  if (tgt.os == OS_WINDOWS) {
+    if (is_dir("/usr/share/mingw-w64/include")) cand[n++] = "/usr/share/mingw-w64/include";
+    else if (is_dir("/usr/x86_64-w64-mingw32/include")) cand[n++] = "/usr/x86_64-w64-mingw32/include";
+  } else if (tgt.os == OS_LINUX) {
+    if (same_arch) {
+      cand[n++] = "/usr/local/include";
+      cand[n++] = xfmt("/usr/include/%s-linux-gnu", arch);
+      cand[n++] = "/usr/include";
+    } else {
+      cand[n++] = xfmt("/usr/%s-linux-gnu/include", arch);
+    }
+  } else if (tgt.os == OS_MACOS) {
+    cand[n++] = "/usr/local/include";
+    cand[n++] = "/usr/include";
+  }
+  for (k = 0; k < n; k++) if (is_dir(cand[k])) pp_add_include(cand[k], 1);
+}
+
 static Vec *g_defs;
 static int units_compiled;
 static void setup_macros(void) {
@@ -255,6 +281,8 @@ int rcc_main(int argc, char **argv) {
     if (!strncmp(a, "-D", 2)) { VPUSH(defs, xfmt("D%s", a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : ""))); continue; }
     if (!strncmp(a, "-U", 2)) { VPUSH(defs, xfmt("U%s", a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : ""))); continue; }
     if (!strcmp(a, "-include") && i + 1 < argc) { VPUSH(forced, argv[++i]); continue; }
+    if (!strcmp(a, "-nostdlibinc")) { nosysinc = true; continue; }
+    if (!strcmp(a, "-nostdlibinc")) { nosysinc = true; continue; }
     if (!strcmp(a, "-nostdinc")) { nostdinc = true; continue; }
     if (!strcmp(a, "-g") || !strcmp(a, "-g1") || !strcmp(a, "-g2") || !strcmp(a, "-g3") || !strcmp(a, "-ggdb")) { opt_debug = true; continue; }
     if (!strcmp(a, "-g0")) { opt_debug = false; continue; }
@@ -315,6 +343,8 @@ int rcc_main(int argc, char **argv) {
       if (!incdir || !is_dir(incdir)) incdir = is_dir(cand2) ? cand2 : cand;
     }
     if (incdir && is_dir(incdir)) pp_add_include(incdir, 1);
+    if (!nosysinc) add_system_includes();
+    if (incdir && is_dir(incdir)) pp_add_include(xfmt("%s/fallback", incdir), 1); /* declarations for hosts without a C library */
   }
   pp_prelude = prelude_src;
 

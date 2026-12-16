@@ -331,7 +331,7 @@ static int64_t ev_cond(void) {
   return c;
 }
 
-static bool has_include_check(Tok **rest, Tok *t, const char *from_dir) {
+static bool has_include_check(Tok **rest, Tok *t, const char *from_dir, bool next) {
   /* __has_include ( "x" | <x> ) */
   char *name = NULL;
   bool quoted = false, ok;
@@ -350,7 +350,7 @@ static bool has_include_check(Tok **rest, Tok *t, const char *from_dir) {
   }
   if (is_p(t, ')')) t = t->next;
   *rest = t;
-  ok = name && find_include(name, quoted, from_dir) != NULL;
+  ok = name && (next ? find_include_next(name, from_dir) : find_include(name, quoted, from_dir)) != NULL;
   return ok;
 }
 
@@ -382,7 +382,7 @@ static bool eval_cond_line(Tok *start, Tok **rest) {
       t = x;
     } else if (is_id(t, "__has_include") || is_id(t, "__has_include_next")) {
       Tok *r2;
-      bool ok = has_include_check(&r2, t, from_dir);
+      bool ok = has_include_check(&r2, t, from_dir, is_id(t, "__has_include_next"));
       Tok *num = tokenize_str(ok ? "1" : "0", t->loc);
       num->next = NULL;
       cur = cur->next = num;
