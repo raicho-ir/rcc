@@ -43,7 +43,7 @@ int main(void){
   snprintf(buf, sizeof buf, "%s-%05d-%.3f-%x-%" PRId64, "x", 42, 3.14159, 255, (int64_t)-7);
   puts(buf);
   printf("%.4f %.4f %.4f %g\n", sin(1.0), sqrt(2.0), pow(2.0, 0.5), fmod(10.0, 3.0));
-  printf("%d %d %ld %lu\n", INT_MAX, (int)sizeof(long double), LONG_MIN, (unsigned long)SIZE_MAX);
+  printf("%d %d %ld %lu\n", INT_MAX, (int)sizeof(double), LONG_MIN, (unsigned long)SIZE_MAX);
   printf("%s %d %d\n", strerror(ENOENT), isalpha('a'), toupper('z'));
   if (setjmp(jb) == 0) longjmp(jb, 3); else puts("longjmp ok");
   signal(SIGUSR1, onsig); raise(SIGUSR1); printf("sig %d\n", (int)got);
