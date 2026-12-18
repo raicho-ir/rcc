@@ -140,4 +140,11 @@ static inline int __builtin_isless(double a, double b) { return a < b; }
 static inline int __builtin_isgreaterequal(double a, double b) { return a >= b; }
 static inline int __builtin_islessequal(double a, double b) { return a <= b; }
 static inline int __builtin_isunordered(double a, double b) { return a != a || b != b; }
+int __builtin_abs(int) __asm__("abs");
+long __builtin_labs(long) __asm__("labs");
+long long __builtin_llabs(long long) __asm__("llabs");
+static inline void __builtin_ia32_sfence(void) {}
+static inline void __builtin_ia32_lfence(void) {}
+static inline void __builtin_ia32_mfence(void) {}
+static inline void __builtin_ia32_pause(void) {}
 #endif

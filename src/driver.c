@@ -77,6 +77,7 @@ static void predefined(void) {
   def("__SIZEOF_POINTER__", "8"); def("__SIZEOF_SIZE_T__", "8"); def("__SIZEOF_WCHAR_T__", tgt.wchar_size == 2 ? "2" : "4");
   def("__SIZEOF_PTRDIFF_T__", "8");
   def("__SIZEOF_LONG__", lp64 ? "8" : "4");
+  if (lp64 || tgt.os == OS_WINDOWS) def("__SIZEOF_INT128__", "16");
   def("__INT_MAX__", "2147483647"); def("__SCHAR_MAX__", "127"); def("__SHRT_MAX__", "32767");
   def("__LONG_LONG_MAX__", "9223372036854775807LL"); def("__LONG_MAX__", lp64 ? "9223372036854775807L" : "2147483647L");
   def("__INT8_TYPE__", "signed char"); def("__INT16_TYPE__", "short"); def("__INT32_TYPE__", "int"); def("__INT64_TYPE__", lp64 ? "long" : "long long");
@@ -110,7 +111,8 @@ static void predefined(void) {
   if (tgt.arch == ARCH_A64) { def("__aarch64__", "1"); def("__arm64__", "1"); if (tgt.os == OS_MACOS) def("__ARM_64BIT_STATE", "1"); }
   if (tgt.arch == ARCH_RV64) { def("__riscv", "1"); def("__riscv_xlen", "64"); }
   if (tgt.os == OS_LINUX) { def("__linux__", "1"); def("__linux", "1"); def("__gnu_linux__", "1"); def("__unix__", "1"); def("__unix", "1"); def("__ELF__", "1"); }
-  if (tgt.os == OS_WINDOWS) { def("_WIN32", "1"); def("_WIN64", "1"); def("__WIN32__", "1"); def("__WIN64__", "1"); def("WIN32", "1"); def("__MINGW32__", "1"); def("__MINGW64__", "1"); }
+  if (tgt.os == OS_WINDOWS) { def("_WIN32", "1"); def("_WIN64", "1"); def("__WIN32__", "1"); def("__WIN64__", "1"); def("WIN32", "1"); def("__MINGW32__", "1"); def("__MINGW64__", "1");
+    def("__cdecl", ""); def("_cdecl", ""); def("__stdcall", ""); def("_stdcall", ""); def("__fastcall", ""); def("_fastcall", ""); def("__thiscall", ""); def("_thiscall", ""); def("__vectorcall", ""); def("_vectorcall", ""); }
   if (tgt.os == OS_MACOS) { def("__APPLE__", "1"); def("__MACH__", "1"); def("__APPLE_CC__", "1"); def("__unix__", "1"); }
   if (!tgt.char_signed) def("__CHAR_UNSIGNED__", "1");
   defi("__ATOMIC_RELAXED", 0); defi("__ATOMIC_CONSUME", 1); defi("__ATOMIC_ACQUIRE", 2); defi("__ATOMIC_RELEASE", 3);
@@ -248,8 +250,9 @@ static int system_link(rch_obj *obj, const char *o, Vec *ldflags) {
     char cmd[4096];
     int r;
     if (!cands[ci] || !cands[ci][0]) continue;
-    snprintf(cmd, sizeof cmd, "%s %s%s%s -o '%s'%s", cands[ci], obj ? "'" : "", obj ? tmpo : "", obj ? "'" : "", o, ldflags->n ? "" : " -lm 2>/dev/null");
+    snprintf(cmd, sizeof cmd, "%s %s%s%s -o '%s'", cands[ci], obj ? "'" : "", obj ? tmpo : "", obj ? "'" : "", o);
     for (k = 0; k < ldflags->n; k++) { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " '%s'", (char *)ldflags->d[k]); }
+    { size_t l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " -lm%s", cands[ci + 1] ? " 2>/dev/null" : ""); }
     r = system(cmd);
     if (r == 0) { if (obj) remove(tmpo); return 0; }
   }

@@ -208,6 +208,7 @@ static int counter_val;
 static int incl_depth;
 
 static Tok *preprocess2(Tok *t);
+static bool if_mode; /* expanding an #if line: the operand of a defined coming out of a macro stays unexpanded */
 static Tok *expand_only(Tok *t);
 static bool expand_macro(Tok **rest, Tok *tok);
 
@@ -354,20 +355,10 @@ static bool has_include_check(Tok **rest, Tok *t, const char *from_dir, bool nex
   return ok;
 }
 
-static bool eval_cond_line(Tok *start, Tok **rest) {
+static Tok *resolve_defined_tokens(Tok *first, Tok *end, Tok *eof_src, const char *from_dir) {
   Tok head = {0}, *cur = &head, *t;
-  Tok *end = skip_line(start->next);
-  Tok *line;
-  int64_t v;
-  const char *from_dir = dir_of((char *)file_names.d[start->loc.file]);
-  /* detach the line */
-  for (t = start->next; t != end; t = t->next) cur = cur->next = copy_tok(t);
-  cur->next = new_eof(start);
-  *rest = end;
-  /* handle defined / __has_include before expansion */
-  cur = &head;
   head.next = NULL;
-  for (t = start->next; t != end;) {
+  for (t = first; t != end && t->k != T_EOF;) {
     if (is_id(t, "defined")) {
       Tok *x = t->next;
       bool paren = is_p(x, '(');
@@ -392,13 +383,31 @@ static bool eval_cond_line(Tok *start, Tok **rest) {
       Tok *x = t->next;
       Tok *num = tokenize_str("0", t->loc);
       num->next = NULL;
-      if (is_p(x, '(')) { int d = 0; do { if (is_p(x, '(')) d++; else if (is_p(x, ')')) d--; x = x->next; } while (d && x != end); }
+      if (is_p(x, '(')) { int d = 0; do { if (is_p(x, '(')) d++; else if (is_p(x, ')')) d--; x = x->next; } while (d && x != end && x->k != T_EOF); }
       cur = cur->next = num;
       t = x;
     } else { cur = cur->next = copy_tok(t); t = t->next; }
   }
+  cur->next = new_eof(eof_src);
+  return head.next;
+}
+
+static bool eval_cond_line(Tok *start, Tok **rest) {
+  Tok head = {0}, *cur = &head, *t;
+  Tok *end = skip_line(start->next);
+  Tok *line;
+  int64_t v;
+  const char *from_dir = dir_of((char *)file_names.d[start->loc.file]);
+  /* detach the line */
+  for (t = start->next; t != end; t = t->next) cur = cur->next = copy_tok(t);
   cur->next = new_eof(start);
+  *rest = end;
+  head.next = resolve_defined_tokens(start->next, end, start, from_dir);
+  if_mode = true;
   line = expand_only(head.next);
+  if_mode = false;
+  /* 'defined' may also come out of a macro expansion (mingw-w64's __INTRINSIC_PROLOG) */
+  line = resolve_defined_tokens(line, NULL, start, from_dir);
   /* remaining identifiers are 0 (done by primary) */
   ev_tok = line;
   ev_unsigned = false;
@@ -653,9 +662,18 @@ static bool expand_macro(Tok **rest, Tok *tok) {
   }
 }
 
+
 static Tok *expand_only(Tok *t) {
   Tok head = {0}, *cur = &head;
   while (t->k != T_EOF) {
+    if (if_mode && is_id(t, "defined")) {
+      Tok *x = t->next;
+      cur = cur->next = t;
+      t = x;
+      if (is_p(t, '(')) { cur = cur->next = t; t = t->next; }
+      if (t->k == T_ID) { cur = cur->next = t; t = t->next; }
+      continue;
+    }
     if (expand_macro(&t, t)) continue;
     cur = cur->next = t;
     t = t->next;
@@ -923,6 +941,7 @@ void pp_dump_deps(FILE *out, const char *target) {
 void pp_output_text(FILE *out, Tok *t) {
   int line = 0, file = -1;
   for (; t && t->k != T_EOF; t = t->next) {
+    { const char *fn = (const char *)file_names.d[t->loc.file]; if (!strcmp(fn, "<builtin>") || strstr(fn, "__rcc_builtins.h")) continue; }
     if (t->bol || t->loc.file != file) {
       if (t->loc.file != file || t->loc.line > line + 8 || t->loc.line < line) {
         fprintf(out, "\n# %d \"%s\"\n", t->loc.line, (char *)file_names.d[t->loc.file]);

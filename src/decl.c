@@ -221,7 +221,21 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
       if (attr) attr->align = a;
       continue;
     }
-    if (at_kw("_Complex") || at_kw("__complex__") || at_kw("__int128")) {
+    if (at_kw("__int128") || at_kw("__int128_t") || at_kw("__uint128_t")) {
+      /* storage only: a 16-byte aligned opaque value (no arithmetic) so system headers that mention it still parse */
+      static Type *i128;
+      if (!i128) {
+        Type *st = new_type(TY_STRUCT, 16, 16);
+        Member *a = xmalloc(sizeof *a), *b = xmalloc(sizeof *b);
+        a->ty = ty_ullong; a->name = "lo"; a->offset = 0; a->next = b;
+        b->ty = ty_ullong; b->name = "hi"; b->offset = 8;
+        st->members = a; st->complete = true; st->tag = "__int128";
+        i128 = st;
+      }
+      ty = i128; adv(); counter += SP_OTHER; seen_type = true;
+      continue;
+    }
+    if (at_kw("_Complex") || at_kw("__complex__")) {
       error_at(tok->loc, "'%.*s' is not supported", tok->len, tok->s);
       adv();
       continue;

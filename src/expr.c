@@ -535,7 +535,7 @@ bool is_typename(Tok *t) {
     "struct", "union", "enum", "typedef", "static", "extern", "inline", "const", "volatile", "restrict", "__restrict",
     "__restrict__", "_Alignas", "_Thread_local", "__thread", "typeof", "__typeof__", "__typeof", "_Noreturn", "__inline",
     "__inline__", "register", "auto", "__attribute__", "__extension__", "__signed__", "__signed", "__const", "__volatile__",
-    "__volatile", "_Complex", "__complex__", "__int128", "_Atomic", "__builtin_va_list", "__const__", NULL};
+    "__volatile", "_Complex", "__complex__", "__int128", "__int128_t", "__uint128_t", "__declspec", "__attribute", "__alignas", "__thread", "_Atomic", "__builtin_va_list", "__const__", NULL};
   int i;
   Sym *s;
   if (t->k != T_ID) return false;
