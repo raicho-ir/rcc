@@ -117,6 +117,10 @@ static size_t abi_params(Type *ft, rch_type *out, size_t cap, size_t *nfixed_out
   return n;
 }
 static rch_val temp_agg_slot(int size) {
-  uint32_t s = rch_func_slot_new(F, (uint64_t)((size + 15) / 16 * 16 + 16), 16);
+  uint64_t sz = (uint64_t)((size + 15) / 16 * 16 + 16);
+  uint32_t s = pool_get(sz, 16);
+  PSlot *p = xmalloc(sizeof *p);
+  p->slot = s; p->size = sz; p->align = 16;
+  VPUSH(tmp_log, p);
   return rch_slotaddr(B, s);
 }

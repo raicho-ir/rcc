@@ -185,6 +185,7 @@ struct Node {
   Node *default_case;
   Node *target;          /* goto: label node; case/break: owner */
   int id;                /* label id used by codegen */
+  int lv_lo, lv_hi;      /* block: range of cur_fn->locals declared inside it */
   long ival2;            /* case range upper bound */
   bool vla_scope;        /* block declares variable length arrays: stack is restored at its end */
   bool has_cf;           /* expression contains control flow (needs spilling of siblings) */

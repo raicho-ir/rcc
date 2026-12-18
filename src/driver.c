@@ -145,7 +145,8 @@ static const char *prelude_src =
   "double __builtin_exp(double) __asm__(\"exp\");\n"
   "double __builtin_log(double) __asm__(\"log\");\n"
   "double __builtin_fmod(double, double) __asm__(\"fmod\");\n"
-  "double __builtin_ceil_(double) __asm__(\"ceil\");\n";
+  "double __builtin_ceil_(double) __asm__(\"ceil\");\n"
+  "#include <__rcc_builtins.h>\n";
 
 static const char *exe_dir(const char *argv0) {
   char *p = xstrdup(argv0);

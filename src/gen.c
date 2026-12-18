@@ -58,14 +58,49 @@ static rch_val ptr_off(rch_val p, int64_t off) {
   return rch_ptradd(B, p, iconst(RCH_I64, off));
 }
 
+/* stack slots are pooled: block-scoped locals and statement-scoped temporaries give their slot back
+ * when they go out of scope, so large functions do not end up with one frame slot per temporary */
+typedef struct PSlot { uint32_t slot; uint64_t size; uint32_t align; } PSlot;
+static Vec pool_free, tmp_log;
+static void pool_reset(void) { pool_free.n = 0; tmp_log.n = 0; }
+static uint32_t pool_get(uint64_t size, uint32_t align) {
+  int i;
+  for (i = 0; i < pool_free.n; i++) {
+    PSlot *p = pool_free.d[i];
+    if (p->size == size && p->align == align) { uint32_t sl = p->slot; pool_free.d[i] = pool_free.d[--pool_free.n]; return sl; }
+  }
+  return rch_func_slot_new(F, size, align);
+}
+static void pool_put(uint32_t slot, uint64_t size, uint32_t align) {
+  PSlot *p = xmalloc(sizeof *p);
+  p->slot = slot; p->size = size; p->align = align;
+  VPUSH(pool_free, p);
+}
+static void var_dims(Obj *v, uint64_t *size, uint32_t *align) {
+  int sz = (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->vla_len) ? 8 : unqual(v->ty)->size;
+  int al = v->user_align > unqual(v->ty)->align ? v->user_align : unqual(v->ty)->align;
+  *size = sz > 0 ? (uint64_t)sz : 1; *align = (uint32_t)(al > 0 ? al : 1);
+}
 /* slots for locals */
 static uint32_t slot_of(Obj *v) {
   if (v->slot < 0) {
-    int sz = (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->vla_len) ? 8 : unqual(v->ty)->size;
-    int al = v->user_align > unqual(v->ty)->align ? v->user_align : unqual(v->ty)->align;
-    v->slot = (int)rch_func_slot_new(F, sz > 0 ? (uint64_t)sz : 1, (uint32_t)(al > 0 ? al : 1));
+    uint64_t sz; uint32_t al;
+    var_dims(v, &sz, &al);
+    v->slot = (int)pool_get(sz, al);
   }
   return (uint32_t)v->slot;
+}
+static void release_locals(int lo, int hi) {
+  int i;
+  if (!cur_fn) return;
+  for (i = lo; i < hi && i < cur_fn->locals.n; i++) {
+    Obj *v = cur_fn->locals.d[i];
+    uint64_t sz; uint32_t al;
+    if (v->slot < 0 || v->is_param) continue;
+    var_dims(v, &sz, &al);
+    pool_put((uint32_t)v->slot, sz, al);
+    v->slot = -1;
+  }
 }
 static rch_val temp_slot_addr(Type *t) {
   int sz = unqual(t)->size;
@@ -79,7 +114,7 @@ static rch_sym obj_sym(Obj *o);
 static void define_global(Obj *o);
 
 #include "abi.inc"
-void gen_reset(void) { obj_done.n = 0; M = NULL; F = NULL; B = NULL; BLK = NULL; FN = NULL; }
+void gen_reset(void) { pool_reset(); obj_done.n = 0; M = NULL; F = NULL; B = NULL; BLK = NULL; FN = NULL; }
 static int sret_slot = -1;
 static bool def_extras;
 static void va_extras(Type *ft, int *ngp, int *nfp);
@@ -208,7 +243,7 @@ static void copy_agg(rch_val dst, rch_val src, Type *ty) {
 static rch_val bf_load(rch_val addr, Member *m) {
   rch_type t = rtype(m->ty);
   int bits = unqual(m->ty)->size * 8;
-  rch_val v = rch_load(B, t, addr, 1);
+  rch_val v = rch_load(B, t, addr, 0);
   int left = bits - m->bit_off - m->bit_width;
   if (left) v = rch_shl(B, t, v, iconst(t, left));
   if (unqual(m->ty)->k == TY_BOOL || unqual(m->ty)->is_unsigned) v = rch_lshr(B, t, v, iconst(t, bits - m->bit_width));
@@ -219,12 +254,12 @@ static void bf_store(rch_val addr, Member *m, rch_val v) {
   rch_type t = rtype(m->ty);
   int bits = unqual(m->ty)->size * 8;
   uint64_t mask = (m->bit_width >= 64 ? ~0ULL : ((1ULL << m->bit_width) - 1));
-  rch_val old = rch_load(B, t, addr, 1);
+  rch_val old = rch_load(B, t, addr, 0);
   rch_val keep = iconst(t, (int64_t)~(mask << m->bit_off));
   rch_val nv = rch_and(B, t, v, iconst(t, (int64_t)mask));
   (void)bits;
   if (m->bit_off) nv = rch_shl(B, t, nv, iconst(t, m->bit_off));
-  rch_store(B, t, addr, rch_or(B, t, rch_and(B, t, old, keep), nv), 1);
+  rch_store(B, t, addr, rch_or(B, t, rch_and(B, t, old, keep), nv), 0);
 }
 
 static rch_val member_addr(Node *n) {
@@ -757,7 +792,16 @@ static rch_block *label_block(Node *l) {
   return l->cg;
 }
 
+static void gen_stmt_inner(Node *n);
 static void gen_stmt(Node *n) {
+  int mark = tmp_log.n, i;
+  if (!n) return;
+  gen_stmt_inner(n);
+  for (i = mark; i < tmp_log.n; i++) VPUSH(pool_free, tmp_log.d[i]);
+  tmp_log.n = mark;
+}
+
+static void gen_stmt_inner(Node *n) {
   if (!n) return;
   set_loc(n->loc);
   switch (n->k) {
@@ -768,6 +812,7 @@ static void gen_stmt(Node *n) {
       int sslot = -1;
       if (n->vla_scope) { sslot = (int)rch_func_slot_new(F, 8, 8); save = rch_ssave(B); rch_store(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sslot), save, 3); }
       for (s = n->body; s; s = s->next) gen_stmt(s);
+      release_locals(n->lv_lo, n->lv_hi);
       if (sslot >= 0) rch_srestore(B, rch_load(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sslot), 3));
       return;
     }
@@ -910,6 +955,20 @@ static void gen_stmt(Node *n) {
       return;
     }
     case N_GOTO: {
+      if (n->lhs) {
+        int i, nl = n->cases.n;
+        uint64_t *vals = xmalloc((size_t)(nl + 1) * 8);
+        rch_block **tg = xmalloc((size_t)(nl + 1) * sizeof *tg), *bad = new_block0();
+        const rch_val **cargs = xmalloc((size_t)(nl + 1) * sizeof *cargs);
+        size_t *ncargs = xmalloc((size_t)(nl + 1) * sizeof *ncargs);
+        rch_val c = rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, gen_expr(n->lhs));
+        for (i = 0; i < nl; i++) { Node *l = n->cases.d[i]; vals[i] = (uint64_t)l->id + 1; tg[i] = label_block(l); cargs[i] = NULL; ncargs[i] = 0; }
+        rch_switch(B, RCH_I64, c, bad, NULL, 0, (size_t)nl, vals, tg, cargs, ncargs);
+        begin_block(bad);
+        rch_unreachable(B);
+        start_dead();
+        return;
+      }
       if (n->target) rch_br(B, label_block(n->target), NULL, 0); else rch_unreachable(B);
       start_dead();
       return;
@@ -926,6 +985,7 @@ static rch_val gen_expr_wrap(Node *n) {
 }
 
 static void gen_function(Obj *fo) {
+  pool_reset();
   Type *ft = unqual(fo->ty);
   Obj *v;
   size_t np = 0, i, nfixed_p;

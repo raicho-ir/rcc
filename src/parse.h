@@ -100,6 +100,7 @@ extern Obj *cur_fn;
 extern Node *cur_switch;
 extern Vec labels_used;
 int new_label_id(void);
+int label_addr_id(const char *name);
 
 Node *parse_builtin(Tok *name_tok);
 bool is_atomic_builtin(Tok *t);

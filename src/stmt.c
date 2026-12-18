@@ -2,7 +2,24 @@
 #include "parse.h"
 
 static Node *brk_target, *cont_target;
-static Vec fn_gotos, fn_labels;
+static Vec fn_gotos, fn_labels, fn_addr, fn_cgotos;
+
+/* computed goto: the address of a label is a small integer (id + 1); 'goto *p' dispatches over every address-taken label */
+int label_addr_id(const char *name) {
+  int i;
+  Node *st;
+  for (i = 0; i < fn_addr.n; i++) { Node *l = fn_addr.d[i]; if (!strcmp(l->str, name)) return l->id; }
+  st = new_node(N_LABEL, tok->loc);
+  st->str = xstrdup(name);
+  st->id = new_label_id();
+  VPUSH(fn_addr, st);
+  return st->id;
+}
+static int addr_id_of(const char *name) {
+  int i;
+  for (i = 0; i < fn_addr.n; i++) { Node *l = fn_addr.d[i]; if (!strcmp(l->str, name)) return l->id; }
+  return -1;
+}
 
 static Node *stmt(void);
 
@@ -21,6 +38,7 @@ Node *compound_stmt(void) {
   Node *n = new_node(N_BLOCK, tok->loc);
   Node head = {0}, *cur = &head;
   int vla_before = vla_decls;
+  int lv_lo = cur_fn ? cur_fn->locals.n : 0;
   expect_p('{');
   enter_scope();
   while (!at_p('}') && tok->k != T_EOF) {
@@ -45,6 +63,7 @@ Node *compound_stmt(void) {
   leave_scope();
   n->body = head.next;
   n->vla_scope = vla_decls != vla_before;
+  n->lv_lo = lv_lo; n->lv_hi = cur_fn ? cur_fn->locals.n : 0;
   return n;
 }
 
@@ -62,8 +81,19 @@ void resolve_gotos(void) {
     if (!l) error_at(g->loc, "use of undeclared label '%s'", g->str);
     g->target = l;
   }
+  for (i = 0; i < fn_cgotos.n; i++) {
+    Node *g = fn_cgotos.d[i];
+    int k;
+    for (k = 0; k < fn_addr.n; k++) {
+      Node *st = fn_addr.d[k], *l = find_label_node(st->str);
+      if (!l) { error_at(g->loc, "use of undeclared label '%s'", st->str); continue; }
+      VPUSH(g->cases, l);
+    }
+  }
   fn_gotos.n = 0;
   fn_labels.n = 0;
+  fn_addr.n = 0;
+  fn_cgotos.n = 0;
 }
 
 static Node *stmt(void) {
@@ -125,7 +155,14 @@ static Node *stmt(void) {
     if (!cur_switch) { error_at(loc, "'case' outside of a switch"); }
     else {
       int i;
-      c->ival = (int64_t)(cur_switch->ty && unqual(cur_switch->ty)->size == 4 ? (unqual(cur_switch->ty)->is_unsigned ? (int64_t)(uint32_t)c->ival : (int64_t)(int32_t)c->ival) : c->ival);
+      {
+        bool range = c->ival2 != c->ival;
+        if (cur_switch->ty && unqual(cur_switch->ty)->size == 4) {
+          bool u = unqual(cur_switch->ty)->is_unsigned;
+          c->ival = u ? (int64_t)(uint32_t)c->ival : (int64_t)(int32_t)c->ival;
+          c->ival2 = range ? (u ? (int64_t)(uint32_t)c->ival2 : (int64_t)(int32_t)c->ival2) : c->ival;
+        } else if (!range) c->ival2 = c->ival;
+      }
       for (i = 0; i < cur_switch->cases.n; i++) { Node *o = cur_switch->cases.d[i]; if (o->ival == c->ival && o->ival2 == c->ival2) error_at(loc, "duplicate case value"); }
       c->id = new_label_id();
       VPUSH(cur_switch->cases, c);
@@ -199,6 +236,13 @@ static Node *stmt(void) {
   if (at_kw("goto")) {
     adv();
     n = new_node(N_GOTO, loc);
+    if (at_p('*')) {
+      adv();
+      n->lhs = rvalue(expr());
+      expect_p(';');
+      VPUSH(fn_cgotos, n);
+      return n;
+    }
     if (tok->k != T_ID) { error_at(tok->loc, "expected label name"); expect_p(';'); return n; }
     n->str = tok_str(tok);
     adv();
@@ -211,7 +255,7 @@ static Node *stmt(void) {
     n->str = tok_str(tok);
     adv(); adv();
     if (find_label_node(n->str)) error_at(loc, "redefinition of label '%s'", n->str);
-    n->id = new_label_id();
+    n->id = addr_id_of(n->str) >= 0 ? addr_id_of(n->str) : new_label_id();
     VPUSH(fn_labels, n);
     if (at_p('}')) { n->lhs = new_node(N_NOP, loc); return n; }
     n->lhs = stmt();

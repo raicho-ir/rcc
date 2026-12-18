@@ -26,7 +26,7 @@ static const char *others[] = {"__builtin_va_start", "__builtin_va_arg", "__buil
   "__builtin_expect", "__builtin_expect_with_probability", "__builtin_constant_p", "__builtin_types_compatible_p",
   "__builtin_choose_expr", "__builtin_inf", "__builtin_inff", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_nan",
   "__builtin_nanf", "__builtin_prefetch", "__builtin_assume", "__builtin_alloca", "__builtin_assume_aligned", "__builtin_unpredictable",
-  "__builtin_object_size", "__builtin_isnan", "__builtin_isinf", "__builtin_va_arg_pack", NULL};
+  "__builtin_object_size", "__builtin_isnan", "__builtin_isinf", "__builtin_va_arg_pack", "__builtin_frame_address", "__builtin_return_address", NULL};
 
 /* __atomic_* and __sync_* builtins */
 static const struct { const char *name; int op; bool post; bool sync; } atomics[] = {
@@ -254,6 +254,14 @@ Node *parse_builtin(Tok *name_tok) {
   if (!strcmp(name, "__builtin_object_size")) {
     expect_p('('); assign_expr(); expect_p(','); assign_expr(); expect_p(')');
     return new_num(-1, tgt.long_size == 8 ? ty_ulong : ty_ullong, loc);
+  }
+  if (!strcmp(name, "__builtin_frame_address") || !strcmp(name, "__builtin_return_address")) {
+    /* approximated by the current stack pointer (adequate for stack-limit checks) */
+    Node *n = new_node(N_ALLOCA, loc);
+    expect_p('('); assign_expr(); expect_p(')');
+    n->lhs = new_num(0, tgt.long_size == 8 ? ty_ulong : ty_ullong, loc);
+    n->ty = pointer_to(ty_void);
+    return n;
   }
   if (!strcmp(name, "__builtin_alloca")) {
     Node *n = new_node(N_ALLOCA, loc);

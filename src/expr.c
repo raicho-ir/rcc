@@ -820,7 +820,14 @@ Node *unary_expr(void) {
   }
   if (at_p(P_INC)) { adv(); return new_incdec(cast_expr(), 1, false, loc); }
   if (at_p(P_DEC)) { adv(); return new_incdec(cast_expr(), -1, false, loc); }
-  if (at_p(P_ANDAND)) { error_at(loc, "address of label is not supported"); adv(); adv(); return new_num(0, ty_int, loc); }
+  if (at_p(P_ANDAND)) {
+    int id;
+    adv();
+    if (tok->k != T_ID) { error_at(tok->loc, "expected label name"); return new_num(0, ty_int, loc); }
+    id = label_addr_id(tok_str(tok));
+    adv();
+    { Node *n = new_num(id + 1, pointer_to(ty_void), loc); return n; }
+  }
   if (at_kw("sizeof") || at_kw("__sizeof__")) {
     Type *t;
     adv();
