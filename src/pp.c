@@ -621,6 +621,12 @@ static bool expand_macro(Tok **rest, Tok *tok) {
   Macro *m;
   if (tok->k != T_ID) return false;
   if (hide_has(tok->hide, tok->s, tok->len)) return false;
+  if (tok->len == 7 && !memcmp(tok->s, "_Pragma", 7) && tok->next && is_p(tok->next, '(') && tok->next->next &&
+      tok->next->next->k == T_STR && tok->next->next->next && is_p(tok->next->next->next, ')')) {
+    /* _Pragma("...") is accepted and ignored */
+    *rest = tok->next->next->next->next;
+    return true;
+  }
   m = find_macro_n(tok->s, tok->len);
   if (!m) return false;
   if (m->builtin) {

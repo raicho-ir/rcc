@@ -31,8 +31,11 @@ endif
 $(RAICHO)/include/raicho.h:
 	git submodule update --init --recursive
 
-$(LIB): $(RAICHO)/include/raicho.h
+$(LIB): $(RAICHO)/include/raicho.h FORCE
 	$(MAKE) -C $(RAICHO) build/libraicho.a
+
+FORCE:
+.PHONY: FORCE
 
 $(B)/%.o: src/%.c src/rcc.h api/rcc.h | $(B)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
@@ -44,6 +47,7 @@ $(B)/rcc: $(OBJ) $(LIB)
 	$(CC) $(OBJ) $(LIB) -lm -o $@
 
 check: $(B)/rcc
+	sh tests/multi.sh
 	sh tests/c/run.sh
 	sh tests/cross.sh
 	sh tests/abi/run.sh

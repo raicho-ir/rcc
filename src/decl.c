@@ -75,7 +75,10 @@ void leave_scope(void) {
 
 /* ---------------------------------------------------------- objects */
 static int anon_counter;
+#define STRTAB 512
+static struct StrEnt { struct StrEnt *next; const char *data; int len; Type *ty; Obj *obj; } *strtab[STRTAB];
 void decl_reset(void) {
+  memset(strtab, 0, sizeof strtab);
   memset(symtab, 0, sizeof symtab);
   scope_stack.n = 0;
   scope_marks.n = 0;
@@ -104,8 +107,6 @@ Obj *new_anon_gvar(Type *ty, Loc loc) {
   return v;
 }
 
-#define STRTAB 512
-static struct StrEnt { struct StrEnt *next; const char *data; int len; Type *ty; Obj *obj; } *strtab[STRTAB];
 Obj *new_string_obj(const char *data, int len, Type *ty, Loc loc) {
   unsigned h = 0;
   int i;
@@ -384,7 +385,8 @@ static Type *type_suffix(Type *ty) {
   return ty;
 }
 
-static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); }
+static VarAttr pend_attr;
+static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; }
 
 static void pointer_quals(bool *c, bool *v, bool *r) {
   for (;;) {
@@ -1333,7 +1335,10 @@ static void global_declaration(Type *base, VarAttr *attr) {
     if (tok->k == T_EOF) { error_at(tok->loc, "unexpected end of input"); return; }
     if (!first) expect_p(',');
     first = false;
+    memset(&pend_attr, 0, sizeof pend_attr);
     ty = declarator(base, &name, &nl);
+    if (pend_attr.is_weak) da.is_weak = true;
+    if (pend_attr.section) da.section = pend_attr.section;
     parse_asm_label(&da);
     if (!name) { error_at(nl, "declaration does not declare a name"); return; }
     if (attr->is_typedef) {

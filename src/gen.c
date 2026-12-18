@@ -150,13 +150,13 @@ static rch_sym obj_sym(Obj *o) {
     if (o->is_func) {
       rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), RCH_CC_C);
       o->gidx = (int)rch_func_index(f);
-      if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, 0);
+      if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, o->is_weak ? RCH_FN_WEAKREF : 0);
       else rch_func_set_attrs(f, RCH_VIS_DEFAULT, o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0);
     } else {
       /* data: defined here or external declaration */
       uint32_t g = rch_global_new(M, sym_name(o), (uint64_t)(unqual(o->ty)->size > 0 ? unqual(o->ty)->size : 1), (uint32_t)(o->user_align > unqual(o->ty)->align ? o->user_align : unqual(o->ty)->align));
       o->gidx = (int)g;
-      if (!o->is_def) rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, o->is_tls ? RCH_GF_TLS : 0);
+      if (!o->is_def) rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, (o->is_tls ? RCH_GF_TLS : 0) | (o->is_weak ? RCH_GF_WEAKREF : 0));
       else define_global(o);
     }
   }
