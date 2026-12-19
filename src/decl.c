@@ -403,7 +403,7 @@ static Type *type_suffix(Type *ty) {
 }
 
 static VarAttr pend_attr;
-static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; }
+static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; if (a.align > pend_attr.align) pend_attr.align = a.align; if (a.packed) pend_attr.packed = true; }
 
 static void pointer_quals(bool *c, bool *v, bool *r) {
   for (;;) {
@@ -560,6 +560,7 @@ static Member *struct_members(Type *t, bool is_struct, VarAttr *tattr) {
       if (tok->k == T_EOF) break;
       if (!first) expect_p(',');
       first = false;
+      memset(&pend_attr, 0, sizeof pend_attr);
       if (at_p(':')) { m->ty = base; }
       else m->ty = declarator(base, &name, &nl);
       m->name = name;
@@ -572,7 +573,8 @@ static Member *struct_members(Type *t, bool is_struct, VarAttr *tattr) {
         if (m->bit_width > unqual(m->ty)->size * 8) { error_at(nl, "width of bit-field exceeds its type"); m->bit_width = 1; }
       }
       skip_decl_attrs();
-      if (a.packed) t->packed = true;
+      if (pend_attr.align > a.align) a.align = pend_attr.align;
+      if (a.packed || pend_attr.packed) t->packed = true;
       if (a.align && a.align > m->ty->align) { Type *c = xmalloc(sizeof *c); *c = *m->ty; c->align = a.align; m->ty = c; }
       if (unqual(m->ty)->k == TY_FUNC) error_at(nl, "field '%s' declared as a function", name ? name : "");
       if (is_aggregate(unqual(m->ty)) && !unqual(m->ty)->complete) error_at(nl, "field has incomplete type");
