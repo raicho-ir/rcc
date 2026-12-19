@@ -175,8 +175,46 @@ static rch_val gen_vaarg_addr(rch_val ap, Type *t) {
 static rch_val gen_vaarg(Node *n) {
   Type *t = unqual(n->ty);
   rch_val ap = va_ptr(n->lhs), a;
+  if (is_aggregate(t) && va_mode() == VA_SYSV && t->size <= 16 && t->size > 0) {
+    AggAbi ab = agg_abi(t);
+    if (ab.kind == 1) {
+      int i, ngp = 0, nsse = 0, gk = 0, fk = 0;
+      rch_block *regb = new_block0(), *chk2 = new_block0(), *stkb = new_block0(), *join;
+      rch_type jt = RCH_PTR;
+      rch_val gpo, fpo, tmp;
+      for (i = 0; i < ab.n; i++) { if (ab.t[i] == RCH_F32 || ab.t[i] == RCH_F64) nsse++; else ngp++; }
+      join = new_block(1, &jt);
+      tmp = temp_agg_slot((t->size + 15) / 16 * 16);
+      gpo = rch_load(B, RCH_I32, ptr_off(ap, 0), 2);
+      rch_brif(B, rch_ult(B, RCH_I32, gpo, iconst(RCH_I32, 48 - 8 * ngp + 1)), chk2, NULL, 0, stkb, NULL, 0);
+      begin_block(chk2);
+      fpo = rch_load(B, RCH_I32, ptr_off(ap, 4), 2);
+      rch_brif(B, rch_ult(B, RCH_I32, fpo, iconst(RCH_I32, 176 - 16 * nsse + 1)), regb, NULL, 0, stkb, NULL, 0);
+      begin_block(regb);
+      {
+        rch_val save = ld64(ap, 16), res = tmp;
+        for (i = 0; i < ab.n; i++) {
+          bool fl = ab.t[i] == RCH_F32 || ab.t[i] == RCH_F64;
+          rch_val o64 = rch_conv(B, RCH_OP_ZEXT, RCH_I64, fl ? fpo : gpo);
+          rch_val src = rch_ptradd(B, save, rch_add(B, RCH_I64, o64, iconst(RCH_I64, fl ? 16 * fk++ : 8 * gk++)));
+          rch_store(B, RCH_I64, ptr_off(tmp, ab.off[i]), rch_load(B, RCH_I64, src, 3), 3);
+        }
+        if (ngp) rch_store(B, RCH_I32, ptr_off(ap, 0), rch_add(B, RCH_I32, gpo, iconst(RCH_I32, 8 * ngp)), 2);
+        if (nsse) rch_store(B, RCH_I32, ptr_off(ap, 4), rch_add(B, RCH_I32, fpo, iconst(RCH_I32, 16 * nsse)), 2);
+        rch_br(B, join, &res, 1);
+      }
+      begin_block(stkb);
+      {
+        rch_val cur = ld64(ap, 8), a = cur;
+        st64(ap, 8, ptr_off(cur, (t->size + 7) / 8 * 8));
+        rch_br(B, join, &a, 1);
+      }
+      begin_block(join);
+      return rch_block_arg(join, 0);
+    }
+  }
   if (is_aggregate(t) && (va_mode() == VA_SYSV || va_mode() == VA_A64L)) {
-    /* aggregates: memory class only (more than 16 bytes) is supported for now */
+    /* remaining aggregates: memory class (more than 16 bytes) */
     rch_val cur;
     int mode = va_mode();
     cur = ld64(ap, mode == VA_SYSV ? 8 : 0);

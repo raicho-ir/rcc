@@ -37,7 +37,7 @@ $(LIB): $(RAICHO)/include/raicho.h FORCE
 FORCE:
 .PHONY: FORCE
 
-$(B)/%.o: src/%.c src/rcc.h api/rcc.h | $(B)
+$(B)/%.o: src/%.c src/rcc.h api/rcc.h $(wildcard src/*.inc src/*.h) | $(B)
 	$(CC) $(ALL_CFLAGS) -c $< -o $@
 
 $(B):

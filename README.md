@@ -26,4 +26,5 @@ Status:
 
 Tests: `make check` (differential tests against the system C compiler, cross targets under qemu-user, ABI interop with gcc).
 
-Not yet: inline asm, `_Complex`, `__int128`, true 80-bit `long double` (it is `double`), K&R definitions, thread-local storage.
+Supported: K&R definitions, `#line`, `_Pragma` (ignored), weak references, struct `va_arg` on SysV, computed goto.
+Not yet: inline asm (ignored with a warning; empty barriers are silent), `_Complex`, `__int128` arithmetic, true 80-bit `long double` (it is `double`), thread-local storage.

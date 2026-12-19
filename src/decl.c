@@ -308,12 +308,29 @@ Type *declspec(VarAttr *attr) { return declspec_impl(attr, true); }
 /* ------------------------------------------------------ declarators */
 static Type *type_suffix(Type *ty);
 
+static Type *knr_fty;
 static Type *func_params(Type *ret) {
   Param head = {0}, *cur = &head;
   bool variadic = false, has_proto = true;
   /* tok is after '(' */
   if (at_kw("void") && is_p(tok->next, ')')) { adv(); adv(); return func_type(ret, NULL, false, true); }
   if (at_p(')')) { adv(); return func_type(ret, NULL, false, false); }
+  if (tok->k == T_ID && !is_typename(tok) && tok->next && (is_p(tok->next, ',') || is_p(tok->next, ')'))) {
+    /* K&R identifier list: the types follow the declarator */
+    for (;;) {
+      Param *p;
+      if (tok->k != T_ID) { error_at(tok->loc, "expected parameter name"); break; }
+      p = xmalloc(sizeof *p);
+      p->ty = ty_int; p->name = tok_str(tok);
+      adv();
+      cur = cur->next = p;
+      if (at_p(',')) { adv(); continue; }
+      break;
+    }
+    expect_p(')');
+    knr_fty = func_type(ret, head.next, false, false);
+    return knr_fty;
+  }
   while (!at_p(')')) {
     Type *t;
     Param *p;
@@ -1349,6 +1366,27 @@ static void global_declaration(Type *base, VarAttr *attr) {
       continue;
     }
     if (is_function_decl(ty)) {
+      if (ty == knr_fty && !at_p('{') && !at_p(';') && !at_p(',')) {
+        /* K&R parameter declarations */
+        while (!at_p('{') && tok->k != T_EOF) {
+          VarAttr pa = {0};
+          Type *pb = declspec_impl(&pa, true);
+          bool pf = true;
+          while (!at_p(';')) {
+            const char *pn = NULL; Loc pl = tok->loc; Type *pt; Param *q;
+            if (!pf) expect_p(',');
+            pf = false;
+            pt = declarator(pb, &pn, &pl);
+            if (unqual(pt)->k == TY_ARRAY) pt = pointer_to(unqual(pt)->base);
+            else if (unqual(pt)->k == TY_FUNC) pt = pointer_to(pt);
+            for (q = unqual(ty)->params; q; q = q->next) if (pn && !strcmp(q->name, pn)) break;
+            if (!q) error_at(pl, "declaration for parameter '%s' but no such parameter", pn ? pn : "?");
+            else q->ty = pt;
+            if (tok->k == T_EOF) break;
+          }
+          expect_p(';');
+        }
+      }
       v = declare_global(name, ty, &da, nl);
       if (at_p('{')) { function_def(v, ty, nl); return; }
       continue;

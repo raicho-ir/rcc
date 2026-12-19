@@ -879,8 +879,24 @@ static Tok *preprocess2(Tok *t) {
       continue;
     }
     if (is_id(t, "line")) {
-      Tok *n = t->next;
-      t = skip_line(n);
+      Tok *n = t->next, *nx;
+      int oldfile = t->loc.file, newfile = oldfile;
+      long ln = 0;
+      bool ok = n->k == T_NUM && !n->bol;
+      if (ok) ln = strtol(tok_str(n), NULL, 10);
+      if (ok && n->next && n->next->k == T_STR && !n->next->bol && n->next->len >= 2 && n->next->enc == 0) {
+        char *nm = xstrndup(n->next->s + 1, (size_t)n->next->len - 2);
+        newfile = (int)file_names.n;
+        VPUSH(file_names, nm);
+      }
+      nx = skip_line(n);
+      if (ok && nx->k != T_EOF) {
+        long delta = ln - nx->loc.line;
+        Tok *q;
+        for (q = nx; q && q->k != T_EOF; q = q->next)
+          if (q->loc.file == oldfile) { q->loc.line += (int)delta; q->loc.file = newfile; }
+      }
+      t = nx;
       continue;
     }
     if (t->k == T_NUM) { t = skip_line(t); continue; } /* # 123 "file" from other preprocessors */
