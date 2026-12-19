@@ -40,6 +40,9 @@ if [ "$(uname -s)" = Linux ]; then
   $RCC -static -pthread $T/main.c $T/lib.c -o $T/ms || fail=1
   file $T/ms | grep -q "statically linked" || { echo "FAIL -static ignored"; fail=1; }
   chk static "$($T/ms)" 42
+  printf '#include <string.h>\n#include <stdio.h>\nint main(int c,char**v){char a[64],b[64];memset(a,c,64);memcpy(b,a,64);printf("%%d\\n",b[63]);return 0;}' > $T/mc.c
+  $RCC -static $T/mc.c -o $T/mcs || fail=1
+  chk static-memcpy "$($T/mcs)" 1
   $RCC -fvisibility=hidden -c $T/lib.c -o $T/h.o && readelf -s $T/h.o | grep " api" | grep -q HIDDEN || { echo "FAIL -fvisibility"; fail=1; }
   $RCC -MD -MP -MF $T/m.d -c $T/main.c -o $T/m.o && grep -q "^$T/m.o: $T/main.c" $T/m.d && grep -q "^[^ ]*stdio.h:" $T/m.d || { echo "FAIL -MD/-MP"; fail=1; }
   $RCC -std=c99 -funsigned-char $T/s.c $T/a.S -o $T/s || fail=1

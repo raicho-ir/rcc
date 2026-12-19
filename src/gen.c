@@ -365,7 +365,7 @@ static rch_val to_i8_truth(rch_val v, Type *ty) {
   rch_type r = rtype(t);
   if (t->k == TY_BOOL) return v;
   if (is_flonum(t)) { rch_val z = rch_fconst(B, r, 0.0); return rch_xor(B, RCH_I8, rch_binop(B, RCH_OP_FCMP_EQ, r, v, z), iconst(RCH_I8, 1)); }
-  if (t->k == TY_PTR) { v = rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, v); r = RCH_I64; }
+  if (t->k == TY_PTR || t->k == TY_ARRAY || t->k == TY_FUNC) { v = rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, v); r = RCH_I64; }
   return rch_ne(B, r, v, iconst(r, 0));
 }
 

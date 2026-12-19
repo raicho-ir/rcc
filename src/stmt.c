@@ -99,6 +99,11 @@ void resolve_gotos(void) {
 static Node *stmt(void) {
   Loc loc = tok->loc;
   Node *n;
+  if (at_kw("__attribute__") || at_kw("__attribute")) {
+    skip_attributes(NULL);
+    if (at_p(';')) { adv(); return new_node(N_BLOCK, loc); }
+    return stmt();
+  }
   if (at_kw("return")) {
     adv();
     n = new_node(N_RETURN, loc);
