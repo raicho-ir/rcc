@@ -23,6 +23,22 @@ static int addr_id_of(const char *name) {
 
 static Node *stmt(void);
 
+/* statements that leave scopes holding __attribute__((cleanup)) variables run the handlers first */
+static Node *with_cleanups(Node *tail, int base, Loc loc) {
+  Node *b, head = {0}, *cur = &head;
+  int i;
+  if (cl_stack.n <= base) return tail;
+  b = new_node(N_BLOCK, loc);
+  for (i = cl_stack.n - 1; i >= base; i--) {
+    Node *e = new_node(N_EXPR, loc);
+    e->lhs = cl_stack.d[i];
+    cur = cur->next = e;
+  }
+  cur->next = tail;
+  b->body = head.next;
+  return b;
+}
+
 static Node *expr_stmt_node(Node *e, Loc loc) { Node *n = new_node(N_EXPR, loc); n->lhs = e; return n; }
 
 static Node *cond_of(Loc loc) {
@@ -36,7 +52,8 @@ static Node *cond_of(Loc loc) {
 
 Node *compound_stmt(void) {
   Node *n = new_node(N_BLOCK, tok->loc);
-  Node head = {0}, *cur = &head;
+  Node head = {0}, **ap = &head.next;
+  int cl_base = cl_stack.n;
   int vla_before = vla_decls;
   int lv_lo = cur_fn ? cur_fn->locals.n : 0;
   expect_p('{');
@@ -44,6 +61,7 @@ Node *compound_stmt(void) {
   while (!at_p('}') && tok->k != T_EOF) {
     Node *s;
     Tok *start = tok;
+    int cl_before = cl_stack.n;
     if (at_kw("_Static_assert")) {
       Loc l = tok->loc;
       int64_t v;
@@ -56,9 +74,17 @@ Node *compound_stmt(void) {
     if (is_typename(tok) && !(tok->next && is_p(tok->next, ':'))) s = declaration_stmt();
     else s = stmt();
     if (tok == start) { error_at(tok->loc, "unexpected '%.*s'", tok->len, tok->s); adv(); }
-    cur->next = s;
-    while (cur->next) cur = cur->next;
+    *ap = s;
+    while (*ap) ap = &(*ap)->next;
+    if (cl_stack.n > cl_before) {
+      /* the rest of the block runs inside the cleanup scope */
+      Node *cn = new_node(N_CLEANUP, s->loc);
+      cn->lhs = cl_stack.d[cl_stack.n - 1];
+      *ap = cn;
+      ap = &cn->body;
+    }
   }
+  cl_stack.n = cl_base;
   expect_p('}');
   leave_scope();
   n->body = head.next;
@@ -107,12 +133,12 @@ static Node *stmt(void) {
   if (at_kw("return")) {
     adv();
     n = new_node(N_RETURN, loc);
-    if (at_p(';')) { adv(); if (cur_fn && unqual(unqual(cur_fn->ty)->base)->k != TY_VOID) warn_at(loc, "non-void function should return a value"); return n; }
+    if (at_p(';')) { adv(); if (cur_fn && unqual(unqual(cur_fn->ty)->base)->k != TY_VOID) warn_at(loc, "non-void function should return a value"); return with_cleanups(n, 0, loc); }
     {
       Node *e = expr();
       Type *rt = cur_fn ? unqual(cur_fn->ty)->base : ty_int;
       expect_p(';');
-      if (unqual(rt)->k == TY_VOID) { n->lhs = e; return n; }
+      if (unqual(rt)->k == TY_VOID) { n->lhs = e; return with_cleanups(n, 0, loc); }
       if (is_aggregate(unqual(rt))) {
         if (!same_type(unqual(rt), unqual(e->ty))) error_at(loc, "incompatible return type");
         n->lhs = e;
@@ -120,6 +146,16 @@ static Node *stmt(void) {
         e = rvalue(e);
         if (unqual(rt)->k == TY_BOOL) n->lhs = new_cast(e, ty_bool);
         else n->lhs = new_cast(e, rt);
+      }
+      if (cl_stack.n) {
+        Obj *tmp = new_lvar("<retval>", rt, loc);
+        Node *as = new_node(N_EXPR, loc), *blk;
+        as->lhs = new_assign(new_var_node(tmp, loc), n->lhs, loc);
+        n->lhs = new_var_node(tmp, loc);
+        blk = with_cleanups(n, 0, loc);
+        as->next = blk->body;
+        blk->body = as;
+        return blk;
       }
       return n;
     }
@@ -143,6 +179,7 @@ static Node *stmt(void) {
     if (!is_integer(unqual(c->ty))) error_at(loc, "switch quantity is not an integer");
     n->cond = new_cast(c, is_integer(unqual(c->ty)) ? int_promote(c->ty) : ty_int);
     n->ty = n->cond->ty;
+    n->cl_base = cl_stack.n;
     cur_switch = n;
     brk_target = n;
     n->then = stmt();
@@ -190,6 +227,7 @@ static Node *stmt(void) {
     n = new_node(N_FOR, loc);
     expect_p('(');
     enter_scope();
+    n->cl_base = cl_stack.n;
     brk_target = cont_target = n;
     if (is_typename(tok)) n->init = declaration_stmt();
     else { if (!at_p(';')) n->init = expr_stmt_node(expr(), loc); expect_p(';'); }
@@ -207,6 +245,7 @@ static Node *stmt(void) {
     adv();
     n = new_node(N_FOR, loc);
     n->cond = cond_of(loc);
+    n->cl_base = cl_stack.n;
     brk_target = cont_target = n;
     n->then = stmt();
     brk_target = sb; cont_target = sc;
@@ -216,6 +255,7 @@ static Node *stmt(void) {
     Node *sb = brk_target, *sc = cont_target;
     adv();
     n = new_node(N_DO, loc);
+    n->cl_base = cl_stack.n;
     brk_target = cont_target = n;
     n->then = stmt();
     brk_target = sb; cont_target = sc;
@@ -229,14 +269,14 @@ static Node *stmt(void) {
     n = new_node(N_BREAK, loc);
     if (!brk_target) error_at(loc, "'break' outside of a loop or switch");
     n->target = brk_target;
-    return n;
+    return with_cleanups(n, brk_target ? brk_target->cl_base : 0, loc);
   }
   if (at_kw("continue")) {
     adv(); expect_p(';');
     n = new_node(N_CONT, loc);
     if (!cont_target) error_at(loc, "'continue' outside of a loop");
     n->target = cont_target;
-    return n;
+    return with_cleanups(n, cont_target ? cont_target->cl_base : 0, loc);
   }
   if (at_kw("goto")) {
     adv();

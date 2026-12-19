@@ -872,7 +872,34 @@ static Tok *preprocess2(Tok *t) {
     if (is_id(t, "pragma")) {
       Tok *n = t->next;
       if (n->k == T_ID && is_once_pragma(n) && !n->bol) VPUSH(once_files, xstrdup((char *)file_names.d[start->loc.file]));
-      else {
+      else if (n->k == T_ID && !n->bol && n->len == 4 && !strncmp(n->s, "pack", 4)) {
+        static int stk[64], sn;
+        static int curp;
+        Tok *a = n->next;
+        bool ok = a && is_p(a, '(') && !a->bol;
+        if (ok) {
+          a = a->next;
+          if (a->k == T_ID && !a->bol && (is_id(a, "push") || is_id(a, "pop"))) {
+            bool push = is_id(a, "push");
+            a = a->next;
+            if (push) { if (sn < 64) stk[sn++] = curp; }
+            else if (sn > 0) curp = stk[--sn];
+            if (a->k == T_PUNCT && is_p(a, ',') && !a->bol) {
+              a = a->next;
+              if (a->k == T_NUM && !a->bol) curp = (int)strtol(tok_str(a), NULL, 10);
+              else if (a->k == T_ID && !a->bol && sn > 0 && !push) {}
+            }
+          } else if (a->k == T_NUM && !a->bol) curp = (int)strtol(tok_str(a), NULL, 10);
+          else curp = 0;
+          if (curp < 0 || curp > 16) curp = 0;
+        }
+        {
+          Tok *m = xmalloc(sizeof *m);
+          memset(m, 0, sizeof *m);
+          m->k = T_PACKMARK; m->p = curp; m->loc = t->loc;
+          cur = cur->next = m;
+        }
+      } else {
         /* keep other pragmas for the output of -E, drop them otherwise */
       }
       t = skip_line(t->next);
@@ -904,6 +931,15 @@ static Tok *preprocess2(Tok *t) {
     t = skip_line(t);
   }
   cur->next = t;
+  {
+    Tok *pr = &head, *q;
+    int pk = 0;
+    for (q = head.next; q; q = q->next) {
+      if (q->k == T_PACKMARK) { pk = q->p; pr->next = q->next; continue; }
+      q->pack = pk;
+      pr = q;
+    }
+  }
   if (conds) { error_at(conds->tok->loc, "unterminated conditional directive"); conds = NULL; }
   return head.next;
 }

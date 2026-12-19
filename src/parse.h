@@ -21,6 +21,7 @@ _Noreturn void parse_fail(void);
 /* nodes */
 Node *new_node(NodeKind k, Loc loc);
 extern int vla_decls;
+extern Vec cl_stack;                 /* active __attribute__((cleanup)) call nodes */
 extern int quiet_errors;
 Node *new_num(int64_t v, Type *ty, Loc loc);
 Node *new_long(int64_t v, Loc loc);
@@ -54,6 +55,9 @@ typedef struct VarAttr {
   const char *section;
   const char *asm_name;
   bool packed;
+  const char *cleanup;
+  int ctor, dtor;        /* priority+1, 0 = none */
+  const char *alias;
   int vis;               /* 0 default, 1 hidden, 2 protected (internal maps to hidden) */
 } VarAttr;
 Type *declspec(VarAttr *attr);

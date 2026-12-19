@@ -155,7 +155,18 @@ void skip_attributes(VarAttr *attr) {
           if (!strcmp(n, "packed") && attr) attr->packed = true;
           else if (!strcmp(n, "weak") && attr) attr->is_weak = true;
           else if (!strcmp(n, "noreturn") && attr) attr->is_noreturn = true;
-          else if (!strcmp(n, "aligned") && attr) {
+          else if ((!strcmp(n, "constructor") || !strcmp(n, "destructor")) && attr) {
+            int pr = 65535;
+            if (at_p('(')) { adv(); pr = (int)const_expr(); expect_p(')'); }
+            if (n[0] == 'c') attr->ctor = pr + 1; else attr->dtor = pr + 1;
+            continue;
+          } else if (!strcmp(n, "cleanup") && attr) {
+            if (at_p('(')) { adv(); if (tok->k == T_ID) { attr->cleanup = tok_str(tok); adv(); } expect_p(')'); }
+            continue;
+          } else if (!strcmp(n, "alias") && attr) {
+            if (at_p('(')) { adv(); if (tok->k == T_STR) { attr->alias = xstrndup(tok->s + 1, (size_t)tok->len - 2); adv(); } expect_p(')'); }
+            continue;
+          } else if (!strcmp(n, "aligned") && attr) {
             if (at_p('(')) { adv(); attr->align = (int)const_expr(); expect_p(')'); }
             else attr->align = 16;
             continue;
@@ -438,7 +449,7 @@ static Type *type_suffix(Type *ty) {
 }
 
 static VarAttr pend_attr;
-static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; if (a.vis) pend_attr.vis = a.vis; if (a.align > pend_attr.align) pend_attr.align = a.align; if (a.packed) pend_attr.packed = true; }
+static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; if (a.vis) pend_attr.vis = a.vis; if (a.align > pend_attr.align) pend_attr.align = a.align; if (a.packed) pend_attr.packed = true; if (a.ctor) pend_attr.ctor = a.ctor; if (a.dtor) pend_attr.dtor = a.dtor; if (a.alias) pend_attr.alias = a.alias; if (a.cleanup) pend_attr.cleanup = a.cleanup; }
 
 static void pointer_quals(bool *c, bool *v, bool *r) {
   for (;;) {
@@ -507,6 +518,7 @@ static void layout_struct(Type *t, bool is_struct) {
     int mal = m->ty->align;
     int msz = unqual(m->ty)->size;
     if (t->packed) mal = 1;
+    else if (t->pack && mal > t->pack) mal = t->pack;
     if (m->ty && unqual(m->ty)->k == TY_ARRAY && unqual(m->ty)->len < 0) { /* flexible array member */
       long off = align_to((int)((bits + 7) / 8), mal);
       m->offset = (int)off;
@@ -658,6 +670,7 @@ static Type *struct_union_decl(bool is_struct, VarAttr *outer) {
     }
   } else { ty = new_type(is_struct ? TY_STRUCT : TY_UNION, 0, 1); }
   if (attr.packed) ty->packed = true;
+  ty->pack = tok->pack;
   ty->members = struct_members(ty, is_struct, &attr);
   expect_p('}');
   {
@@ -1280,7 +1293,28 @@ static Obj *declare_global(const char *name, Type *ty, VarAttr *a, Loc loc) {
 
 static Node *function_def(Obj *fn, Type *fty, Loc loc);
 
+static void add_array_entry(Obj *fn, int prio, bool fini) {
+  Type *pt = pointer_to(ty_void);
+  Obj *g = new_gvar_obj(xfmt("__rcc_%s_%d", fini ? "dtor" : "ctor", anon_counter++), pt, fn->loc);
+  Reloc *r = xmalloc(sizeof *r);
+  g->is_static = true; g->is_def = true;
+  g->init_data = xmalloc(8);
+  memset(g->init_data, 0, 8);
+  memset(r, 0, sizeof *r);
+  r->label = fn; r->next = NULL;
+  g->init_rels = r;
+  g->section = prio == 65535 ? (fini ? ".fini_array" : ".init_array") : xfmt("%s.%05d", fini ? ".fini_array" : ".init_array", prio);
+  fn->is_used = true;
+}
+static void apply_special(Obj *v, VarAttr *a) {
+  if (a->alias && !v->alias_target) v->alias_target = a->alias;
+  if (v->special_done) return;
+  if (a->ctor) { add_array_entry(v, a->ctor - 1, false); v->special_done = true; }
+  if (a->dtor) { add_array_entry(v, a->dtor - 1, true); v->special_done = true; }
+}
+
 int vla_decls;
+Vec cl_stack;
 static Node *block_declaration(Type *base, VarAttr *attr) {
   Node head = {0}, *cur = &head;
   bool first = true;
@@ -1292,7 +1326,9 @@ static Node *block_declaration(Type *base, VarAttr *attr) {
     if (tok->k == T_EOF) break;
     if (!first) expect_p(',');
     first = false;
+    memset(&pend_attr, 0, sizeof pend_attr);
     ty = declarator(base, &name, &nl);
+    if (pend_attr.cleanup) da.cleanup = pend_attr.cleanup;
     parse_asm_label(&da);
     if (!name) { error_at(nl, "declaration does not declare anything"); break; }
     if (attr->is_typedef) {
@@ -1371,6 +1407,17 @@ static Node *block_declaration(Type *base, VarAttr *attr) {
         st->lhs = local_init(v, in, nl);
         cur = cur->next = st;
       } else if (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->len < 0) error_at(nl, "array '%s' has incomplete type", name);
+      if (da.cleanup) {
+        /* build the call fn(&var) by parsing synthesized tokens */
+        Tok *save = tok, *tmp = lex_buffer(xfmt("%s(&%s)", da.cleanup, name), strlen(da.cleanup) + strlen(name) + 4, nl.file);
+        Node *call;
+        Tok *t2;
+        for (t2 = tmp; t2 && t2->k != T_EOF; t2 = t2->next) t2->loc = nl;
+        tok = tmp;
+        call = expr();
+        tok = save;
+        VPUSH(cl_stack, call);
+      }
     }
   }
   expect_p(';');
@@ -1406,6 +1453,9 @@ static void global_declaration(Type *base, VarAttr *attr) {
     if (pend_attr.is_weak) da.is_weak = true;
     if (pend_attr.section) da.section = pend_attr.section;
     if (pend_attr.vis) da.vis = pend_attr.vis;
+    if (pend_attr.ctor) da.ctor = pend_attr.ctor;
+    if (pend_attr.dtor) da.dtor = pend_attr.dtor;
+    if (pend_attr.alias) da.alias = pend_attr.alias;
     parse_asm_label(&da);
     if (!name) { error_at(nl, "declaration does not declare a name"); return; }
     if (attr->is_typedef) {
@@ -1438,6 +1488,7 @@ static void global_declaration(Type *base, VarAttr *attr) {
         }
       }
       v = declare_global(name, ty, &da, nl);
+      apply_special(v, &da);
       if (at_p('{')) { function_def(v, ty, nl); return; }
       continue;
     }

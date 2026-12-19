@@ -833,6 +833,12 @@ static void gen_stmt_inner(Node *n) {
       if (sslot >= 0) rch_srestore(B, rch_load(B, RCH_PTR, rch_slotaddr(B, (uint32_t)sslot), 3));
       return;
     }
+    case N_CLEANUP: {
+      Node *s;
+      for (s = n->body; s; s = s->next) gen_stmt(s);
+      if (n->lhs->k == N_CALL) gen_call(n->lhs); else gen_expr(n->lhs);
+      return;
+    }
     case N_VLADECL: {
       Obj *v = n->var;
       rch_val sz = gen_expr(n->lhs), p;
@@ -1073,6 +1079,37 @@ static void gen_function(Obj *fo) {
   F = NULL;
 }
 
+static void gen_alias_thunk(Obj *o, Obj *t) {
+  Type *ft = unqual(o->ty);
+  rch_type pt[256];
+  size_t np, i;
+  rch_func *f;
+  rch_block *entry;
+  rch_val args[256], r;
+  rch_type rty, rty2;
+  unsigned nx, q;
+  pool_reset();
+  FN = o;
+  (void)obj_sym(o);
+  f = rch_func_at(M, (size_t)o->gidx);
+  F = f;
+  { size_t nf_; np = abi_params(ft, pt, 250, &nf_); }
+  { rch_type bt[256]; for (i = 0; i < np; i++) bt[i] = (rch_type)(pt[i] & 0x0f); entry = rch_block_new(f, np, bt); }
+  begin_block(entry);
+  cur_loc = (Loc){-1, 0, 0};
+  for (i = 0; i < np; i++) args[i] = rch_block_arg(entry, i);
+  rty = ret_rtype(ft->base); rty2 = ret_rtype2(ft->base); nx = ret_nextra(ft->base);
+  r = rch_call(B, (uint32_t)(obj_sym(t) & 0x7fffffffu), args, np);
+  if (rty == RCH_VOID) { rch_ret(B, RCH_NOVAL); }
+  else {
+    rch_val x[3];
+    for (q = 0; q < nx; q++) x[q] = rch_getret2(B, rty2);
+    for (q = 0; q < nx; q++) rch_setret2(B, rty2, x[q]);
+    rch_ret(B, r);
+  }
+  F = NULL;
+}
+
 rch_module *codegen_unit(const char *name, bool debug) {
   int i;
   src_name = name;
@@ -1080,9 +1117,21 @@ rch_module *codegen_unit(const char *name, bool debug) {
   M = rch_module_new(NULL);
   (void)ity;
   (void)gen_expr_wrap;
+  for (i = 0; i < unit.globals.n; i++) {
+    Obj *o = unit.globals.d[i];
+    if (o->is_func && !o->is_def && o->alias_target) {
+      int j;
+      for (j = 0; j < unit.globals.n; j++) {
+        Obj *t = unit.globals.d[j];
+        if (t->is_func && t->is_def && t->body && !strcmp(t->name, o->alias_target)) { o->is_def = true; o->body = NULL; o->alias_obj = t; break; }
+      }
+      if (!o->alias_obj) warn_at(o->loc, "alias target '%s' not defined in this unit", o->alias_target);
+    }
+  }
   /* functions first (they may create string and static objects), then data */
   for (i = 0; i < unit.globals.n; i++) {
     Obj *o = unit.globals.d[i];
+    if (o->is_func && o->alias_obj) { gen_alias_thunk(o, o->alias_obj); continue; }
     if (o->is_func && o->is_def && o->body) {
       if (o->is_static && o->is_inline && !o->is_used) continue;
       gen_function(o);

@@ -48,7 +48,7 @@ _Noreturn void fatal(const char *fmt, ...);
 
 /* ------------------------------------------------------------- lexer */
 enum {
-  T_EOF = 0, T_ID, T_NUM, T_STR, T_CHR, T_PUNCT, T_KW,
+  T_EOF = 0, T_ID, T_NUM, T_STR, T_CHR, T_PUNCT, T_KW, T_PACKMARK,
   /* multi-character punctuators (single ones use their character) */
   P_ARROW = 256, P_INC, P_DEC, P_SHL, P_SHR, P_LE, P_GE, P_EQ, P_NE, P_ANDAND, P_OROR, P_ELLIPSIS,
   P_ADDEQ, P_SUBEQ, P_MULEQ, P_DIVEQ, P_MODEQ, P_ANDEQ, P_OREQ, P_XOREQ, P_SHLEQ, P_SHREQ, P_HASHHASH
@@ -67,6 +67,7 @@ struct Tok {
   Tok *next;
   int enc;               /* string/char prefix: 0 none, 'L', 'u' (u16), 'U' (u32), '8' (u8) */
   int kw;                /* keyword id for T_KW */
+  int pack;              /* #pragma pack value in effect (0 = default) */
 };
 
 Tok *lex_buffer(const char *src, size_t len, int file);
@@ -124,6 +125,7 @@ struct Type {
   bool complete;
   bool flexible;         /* last member is a flexible array */
   bool packed;
+  int pack;
   int user_align;
   const char *tag;
   Type *origin;          /* qualified copies point at the unqualified type */
@@ -160,7 +162,7 @@ typedef enum {
   N_NUM, N_FNUM, N_STR, N_VAR, N_ADDR, N_DEREF, N_MEMBER, N_CALL, N_NEG, N_NOT, N_LNOT, N_BIN,
   N_ASSIGN, N_OPASSIGN, N_PREINC, N_POSTINC, N_COND, N_COMMA, N_LOGAND, N_LOGOR, N_CAST, N_STMTEXPR,
   N_VASTART, N_VAARG, N_VAEND, N_VACOPY, N_ALLOCA, N_BUILTIN,
-  N_BLOCK, N_IF, N_FOR, N_DO, N_SWITCH, N_CASE, N_DEFAULT, N_BREAK, N_CONT, N_GOTO, N_LABEL, N_RETURN,
+  N_BLOCK, N_IF, N_FOR, N_DO, N_SWITCH, N_CASE, N_DEFAULT, N_BREAK, N_CONT, N_GOTO, N_LABEL, N_CLEANUP, N_RETURN,
   N_EXPR, N_NOP, N_INITVAR, N_ZERO, N_COPY_AGG, N_VLADECL
 } NodeKind;
 
@@ -186,6 +188,7 @@ struct Node {
   Node *default_case;
   Node *target;          /* goto: label node; case/break: owner */
   int id;                /* label id used by codegen */
+  int cl_base;           /* loops/switch: cleanup stack height at entry */
   int lv_lo, lv_hi;      /* block: range of cur_fn->locals declared inside it */
   long ival2;            /* case range upper bound */
   bool vla_scope;        /* block declares variable length arrays: stack is restored at its end */
@@ -223,6 +226,9 @@ struct Obj {
   const char *asm_name;
   const char *section;
   int user_align;
+  const char *alias_target;
+  Obj *alias_obj;
+  bool special_done;
   Obj *next;
 };
 
