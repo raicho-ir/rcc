@@ -953,11 +953,35 @@ Tok *preprocess_file(const char *path) {
 }
 
 /* Preprocess a string of predefined macro definitions / forced includes. */
-void pp_dump_deps(FILE *out, const char *target) {
-  int i;
-  fprintf(out, "%s:", target);
-  for (i = 0; i < deps.n; i++) fprintf(out, " %s", (char *)deps.d[i]);
+static bool dep_is_system(const char *path) {
+  IncDir *d;
+  for (d = inc_sys; d; d = d->next) {
+    size_t n = strlen(d->dir);
+    if (n && !strncmp(path, d->dir, n) && (path[n] == '/' || path[n] == '\\')) return true;
+  }
+  return false;
+}
+static void dep_put(FILE *out, const char *s) {
+  for (; *s; s++) { if (*s == ' ' || *s == '#') fputc('\\', out); if (*s == '$') fputc('$', out); fputc(*s, out); }
+}
+void pp_dump_deps(FILE *out, const char *target, bool sys_ok, bool phony) {
+  int i, first = 1;
+  dep_put(out, target);
+  fputc(':', out);
+  for (i = 0; i < deps.n; i++) {
+    const char *dp = deps.d[i];
+    if ((!sys_ok && dep_is_system(dp)) || strstr(dp, "__rcc_builtins.h")) continue;
+    fputs(first ? " " : " \\\n  ", out);
+    first = 0;
+    dep_put(out, dp);
+  }
   fputc('\n', out);
+  if (phony)
+    for (i = 1; i < deps.n; i++) {
+      const char *dp = deps.d[i];
+      if (!sys_ok && dep_is_system(dp)) continue;
+      fputc('\n', out); dep_put(out, dp); fputs(":\n", out);
+    }
 }
 
 void pp_output_text(FILE *out, Tok *t) {

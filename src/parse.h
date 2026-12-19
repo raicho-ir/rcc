@@ -31,6 +31,9 @@ Node *new_add(Node *l, Node *r, Loc loc);
 Node *new_sub(Node *l, Node *r, Loc loc);
 Node *new_binary(BinOp op, Node *l, Node *r, Loc loc);
 Node *new_assign(Node *l, Node *r, Loc loc);
+bool type_is_vla(Type *t);
+Node *type_size_node(Type *t, Loc loc);
+Node *parse_cond_expr(void);
 bool is_lvalue(Node *n);
 bool is_null_ptr_const(Node *n);
 
@@ -51,6 +54,7 @@ typedef struct VarAttr {
   const char *section;
   const char *asm_name;
   bool packed;
+  int vis;               /* 0 default, 1 hidden, 2 protected (internal maps to hidden) */
 } VarAttr;
 Type *declspec(VarAttr *attr);
 Type *declarator(Type *base, const char **name, Loc *nloc);

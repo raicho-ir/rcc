@@ -62,12 +62,14 @@ void error_at(Loc l, const char *fmt, ...) {
   nerrors++;
   if (nerrors > 50) { fprintf(stderr, "rcc: too many errors\n"); exit(1); }
 }
+bool opt_werror, opt_nowarn;
 void warn_at(Loc l, const char *fmt, ...) {
   va_list ap;
+  if (opt_nowarn) return;
   va_start(ap, fmt);
-  report("warning", l, fmt, ap);
+  report(opt_werror ? "error" : "warning", l, fmt, ap);
   va_end(ap);
-  nwarnings++;
+  if (opt_werror) nerrors++; else nwarnings++;
 }
 _Noreturn void fatal(const char *fmt, ...) {
   va_list ap;

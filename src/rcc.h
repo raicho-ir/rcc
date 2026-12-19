@@ -84,7 +84,7 @@ void pp_undef(const char *name);
 extern const char *pp_prelude;
 Tok *preprocess_file(const char *path);        /* returns token list ending in T_EOF; NULL if unreadable */
 void pp_output_text(FILE *out, Tok *t);        /* -E */
-void pp_dump_deps(FILE *out, const char *target);
+void pp_dump_deps(FILE *out, const char *target, bool sys_ok, bool phony);
 
 /* ------------------------------------------------------------- types */
 enum {
@@ -117,6 +117,7 @@ struct Type {
   Type *base;            /* pointer target, array element, function return */
   int len;               /* array length (-1 = incomplete) */
   Node *vla_len;         /* variable length array: length expression */
+  struct Tok *vla_tokens; /* parameter VLA bound parsed once its parameters are in scope */
   Param *params;         /* function */
   bool variadic, oldstyle, has_proto;
   Member *members;       /* struct/union */
@@ -201,6 +202,7 @@ struct Obj {
   Type *ty;
   bool is_local, is_func, is_static, is_extern, is_inline, is_def, is_tls, is_weak, is_noreturn;
   bool is_tentative;
+  int vis;
   bool is_param;
   bool is_used;
   Loc loc;
@@ -251,6 +253,8 @@ rch_module *codegen_unit(const char *src_name, bool debug);
 
 /* options shared with the driver */
 extern bool opt_debug;
+extern int opt_default_vis;     /* -fvisibility= */
+extern bool opt_werror, opt_nowarn;
 extern bool opt_wall;
 extern bool opt_pedantic;
 #endif

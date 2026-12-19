@@ -77,7 +77,7 @@ static void pool_put(uint32_t slot, uint64_t size, uint32_t align) {
   VPUSH(pool_free, p);
 }
 static void var_dims(Obj *v, uint64_t *size, uint32_t *align) {
-  int sz = (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->vla_len) ? 8 : unqual(v->ty)->size;
+  int sz = type_is_vla(v->ty) ? 8 : unqual(v->ty)->size;
   int al = v->user_align > unqual(v->ty)->align ? v->user_align : unqual(v->ty)->align;
   *size = sz > 0 ? (uint64_t)sz : 1; *align = (uint32_t)(al > 0 ? al : 1);
 }
@@ -145,13 +145,19 @@ static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va
 static rch_sig def_sig(Obj *o) { rch_sig r; def_extras = o->is_def; r = make_sig(o->ty, NULL, 0, NULL); def_extras = false; return r; }
 static const char *sym_name(Obj *o) { return o->asm_name ? o->asm_name : o->name; }
 
+static rch_vis obj_vis(const Obj *o) {
+  int v = o->vis;
+  if (!v && opt_default_vis && !o->is_static) v = opt_default_vis;
+  if (v == 3) v = 0;
+  return v == 1 ? RCH_VIS_HIDDEN : v == 2 ? RCH_VIS_PROTECTED : RCH_VIS_DEFAULT;
+}
 static rch_sym obj_sym(Obj *o) {
   if (o->gidx < 0) {
     if (o->is_func) {
       rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), RCH_CC_C);
       o->gidx = (int)rch_func_index(f);
       if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, o->is_weak ? RCH_FN_WEAKREF : 0);
-      else rch_func_set_attrs(f, RCH_VIS_DEFAULT, o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0);
+      else rch_func_set_attrs(f, obj_vis(o), o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0);
     } else {
       /* data: defined here or external declaration */
       uint32_t g = rch_global_new(M, sym_name(o), (uint64_t)(unqual(o->ty)->size > 0 ? unqual(o->ty)->size : 1), (uint32_t)(o->user_align > unqual(o->ty)->align ? o->user_align : unqual(o->ty)->align));
@@ -171,7 +177,7 @@ static void define_global(Obj *o) {
   Reloc *r;
   if (o->is_tls) flags |= RCH_GF_TLS;
   if (is_const || (o->section && !strcmp(o->section, ".rodata"))) flags |= RCH_GF_CONST;
-  rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, o->is_static ? RCH_LINK_INTERNAL : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, flags);
+  rch_global_set_attrs(M, g, obj_vis(o), o->is_static ? RCH_LINK_INTERNAL : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, flags);
   if (o->section && strcmp(o->section, ".rodata") != 0) rch_global_set_section(M, g, o->section);
   if (o->init_data) {
     rch_global_set_init(M, g, o->init_data, (uint64_t)size);
@@ -612,7 +618,7 @@ static rch_val gen_addr(Node *n) {
     case N_VAR: {
       Obj *v = n->var;
       if (v->is_local && !v->is_static) {
-        if (unqual(v->ty)->k == TY_ARRAY && unqual(v->ty)->vla_len) return rch_load(B, RCH_PTR, rch_slotaddr(B, slot_of(v)), 3);
+        if (type_is_vla(v->ty)) return rch_load(B, RCH_PTR, rch_slotaddr(B, slot_of(v)), 3);
         return rch_slotaddr(B, slot_of(v));
       }
       return rch_globaladdr(B, obj_sym(v));
@@ -829,10 +835,7 @@ static void gen_stmt_inner(Node *n) {
     }
     case N_VLADECL: {
       Obj *v = n->var;
-      Type *at = unqual(v->ty);
-      rch_val len = gen_expr(n->lhs), sz, p;
-      store_to(gen_addr(n->rhs), size_t_ty(), len);
-      sz = rch_mul(B, RCH_I64, len, iconst(RCH_I64, unqual(at->base)->size));
+      rch_val sz = gen_expr(n->lhs), p;
       p = rch_salloc(B, sz);
       rch_store(B, RCH_PTR, rch_slotaddr(B, slot_of(v)), p, 3);
       return;

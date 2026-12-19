@@ -159,6 +159,17 @@ void skip_attributes(VarAttr *attr) {
             if (at_p('(')) { adv(); attr->align = (int)const_expr(); expect_p(')'); }
             else attr->align = 16;
             continue;
+          } else if (!strcmp(n, "visibility") && attr) {
+            if (at_p('(')) {
+              adv();
+              if (tok->k == T_STR) {
+                char *s = xstrndup(tok->s + 1, (size_t)tok->len - 2);
+                attr->vis = !strcmp(s, "hidden") || !strcmp(s, "internal") ? 1 : !strcmp(s, "protected") ? 2 : 3;
+                adv();
+              }
+              expect_p(')');
+            }
+            continue;
           } else if (!strcmp(n, "section") && attr) {
             if (at_p('(')) { adv(); if (tok->k == T_STR) { attr->section = xstrndup(tok->s + 1, (size_t)tok->len - 2); adv(); } expect_p(')'); }
             continue;
@@ -308,6 +319,11 @@ Type *declspec(VarAttr *attr) { return declspec_impl(attr, true); }
 /* ------------------------------------------------------ declarators */
 static Type *type_suffix(Type *ty);
 
+static int param_ctx;
+static bool vla_pending(Type *t) {
+  for (t = unqual(t); t->k == TY_ARRAY; t = unqual(t->base)) if (t->vla_len && t->len != -2) return true;
+  return false;
+}
 static Type *knr_fty;
 static Type *func_params(Type *ret) {
   Param head = {0}, *cur = &head;
@@ -341,7 +357,9 @@ static Type *func_params(Type *ret) {
     if (cur != &head) expect_p(',');
     if (at_p(P_ELLIPSIS)) { adv(); variadic = true; break; }
     t = declspec_impl(&a, true);
+    param_ctx++;
     t = declarator(t, &name, &nl);
+    param_ctx--;
     if (unqual(t)->k == TY_ARRAY) t = pointer_to(unqual(t)->base);
     else if (unqual(t)->k == TY_FUNC) t = pointer_to(t);
     p = xmalloc(sizeof *p);
@@ -360,7 +378,25 @@ static Type *array_dims(Type *ty) {
   if (at_p(']')) { adv(); ty = type_suffix(ty); return array_of(ty, -1); }
   if (at_p('*') && is_p(tok->next, ']')) { adv(); adv(); ty = type_suffix(ty); return array_of(ty, -1); }
   {
-    Node *e = cond_expr();
+    int psave = nerrors;
+    Node *e;
+    Tok *bound_start = tok;
+    if (param_ctx) quiet_errors++;
+    e = cond_expr();
+    if (param_ctx) {
+      quiet_errors--;
+      if (nerrors != psave) {
+        /* the bound refers to another parameter: bind it when the function body starts */
+        Type *t;
+        nerrors = psave;
+        expect_p(']');
+        ty = type_suffix(ty);
+        t = array_of(ty, 0);
+        t->vla_tokens = bound_start;
+        t->vla_len = new_num(0, size_t_ty(), bound_start->loc);
+        return t;
+      }
+    }
     expect_p(']');
     {
       int saved = nerrors;
@@ -384,7 +420,6 @@ static Type *array_dims(Type *ty) {
   ty = type_suffix(ty);
   if (vla) {
     Type *t = array_of(ty, 0);
-    if (unqual(ty)->k == TY_ARRAY && (unqual(ty)->vla_len || unqual(ty)->len < 0)) error_at(vla->loc, "only the outermost array dimension may be variable");
     t->vla_len = vla;
     return t;
   }
@@ -403,7 +438,7 @@ static Type *type_suffix(Type *ty) {
 }
 
 static VarAttr pend_attr;
-static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; if (a.align > pend_attr.align) pend_attr.align = a.align; if (a.packed) pend_attr.packed = true; }
+static void skip_decl_attrs(void) { VarAttr a = {0}; skip_attributes(&a); if (a.is_weak) pend_attr.is_weak = true; if (a.section) pend_attr.section = a.section; if (a.vis) pend_attr.vis = a.vis; if (a.align > pend_attr.align) pend_attr.align = a.align; if (a.packed) pend_attr.packed = true; }
 
 static void pointer_quals(bool *c, bool *v, bool *r) {
   for (;;) {
@@ -1221,6 +1256,7 @@ static Obj *declare_global(const char *name, Type *ty, VarAttr *a, Loc loc) {
     if (a->is_noreturn) v->is_noreturn = true;
     if (a->asm_name) v->asm_name = a->asm_name;
     if (a->section) v->section = a->section;
+    if (a->vis) v->vis = a->vis;
     return v;
   }
   v = new_gvar_obj(name, ty, loc);
@@ -1230,6 +1266,7 @@ static Obj *declare_global(const char *name, Type *ty, VarAttr *a, Loc loc) {
   v->is_inline = a->is_inline;
   v->is_tls = a->is_tls;
   v->is_weak = a->is_weak;
+  v->vis = a->vis;
   v->is_noreturn = a->is_noreturn;
   v->asm_name = a->asm_name;
   v->section = a->section;
@@ -1300,15 +1337,25 @@ static Node *block_declaration(Type *base, VarAttr *attr) {
     }
     if (unqual(ty)->k == TY_VOID) { error_at(nl, "variable '%s' has void type", name); continue; }
     if (is_aggregate(unqual(ty)) && !unqual(ty)->complete && !at_p('=')) { error_at(nl, "variable '%s' has incomplete type", name); }
-    if (unqual(ty)->k == TY_ARRAY && unqual(ty)->vla_len && unqual(ty)->len != -2) {
-      Obj *v = new_lvar(name, ty, nl), *lenv = new_lvar("<vla-len>", size_t_ty(), nl);
-      Node *st = new_node(N_VLADECL, nl);
+    if (type_is_vla(ty) && vla_pending(ty)) {
+      Obj *v = new_lvar(name, ty, nl);
+      Node *st;
+      Type *lv;
       if (at_p('=')) error_at(nl, "variable length array may not be initialized");
+      /* snapshot every variable dimension into a hidden variable */
+      for (lv = unqual(ty); lv->k == TY_ARRAY; lv = unqual(lv->base)) {
+        if (lv->vla_len && lv->len != -2) {
+          Obj *lenv = new_lvar("<vla-len>", size_t_ty(), nl);
+          Node *as = new_node(N_EXPR, nl);
+          as->lhs = new_assign(new_var_node(lenv, nl), new_cast(rvalue(lv->vla_len), size_t_ty()), nl);
+          cur = cur->next = as;
+          lv->vla_len = new_var_node(lenv, nl);
+          lv->len = -2;
+        }
+      }
+      st = new_node(N_VLADECL, nl);
       st->var = v;
-      st->lhs = new_cast(rvalue(unqual(ty)->vla_len), size_t_ty());
-      st->rhs = new_var_node(lenv, nl);
-      unqual(ty)->vla_len = new_var_node(lenv, nl);
-      unqual(ty)->len = -2;
+      st->lhs = type_size_node(ty, nl);
       vla_decls++;
       cur = cur->next = st;
     } else {
@@ -1358,6 +1405,7 @@ static void global_declaration(Type *base, VarAttr *attr) {
     ty = declarator(base, &name, &nl);
     if (pend_attr.is_weak) da.is_weak = true;
     if (pend_attr.section) da.section = pend_attr.section;
+    if (pend_attr.vis) da.vis = pend_attr.vis;
     parse_asm_label(&da);
     if (!name) { error_at(nl, "declaration does not declare a name"); return; }
     if (attr->is_typedef) {
@@ -1410,6 +1458,21 @@ static void global_declaration(Type *base, VarAttr *attr) {
   expect_p(';');
 }
 
+static void bind_param_vla(Type *ty) {
+  Type *u = unqual(ty);
+  if (u->k != TY_PTR && u->k != TY_ARRAY) return;
+  bind_param_vla(u->base);
+  if (u->k == TY_ARRAY && u->vla_tokens) {
+    Tok *save = tok;
+    Node *e;
+    tok = u->vla_tokens;
+    u->vla_tokens = NULL;
+    e = parse_cond_expr();
+    tok = save;
+    *u->vla_len = *e;
+  }
+}
+
 static Node *function_def(Obj *fn, Type *fty, Loc loc) {
   Param *p;
   Obj *savefn = cur_fn;
@@ -1431,6 +1494,8 @@ static Node *function_def(Obj *fn, Type *fty, Loc loc) {
     last = v;
   }
   if (t->variadic) fn->has_va = true;
+  /* parameter array bounds that mention other parameters (double a[n][m]) are bound now */
+  for (p = t->params; p; p = p->next) bind_param_vla(p->ty);
   /* old-style parameter lists are not supported; the body follows */
   fn->body = compound_stmt();
   resolve_gotos();

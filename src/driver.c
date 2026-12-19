@@ -13,6 +13,12 @@
 #endif
 
 bool opt_debug, opt_wall, opt_pedantic;
+int opt_default_vis;
+static const char *opt_std_version = "201112L";
+static bool opt_strict_ansi, opt_freestanding;
+static int opt_char_signed = -1;
+/* dependency file generation (-MD/-MMD/-MF/-MT/-MP) */
+static struct { bool on, sys_ok, phony; const char *file, *target; } dep_opt = {false, true, false, NULL, NULL};
 
 static const char *VERSION = "rcc 0.1.0 (Raicho C compiler)";
 
@@ -54,7 +60,7 @@ static void set_target(const char *name) {
   if (!strcmp(name, "x86_64-linux") || !strcmp(name, "x86_64-linux-gnu")) { tgt = (Target){"x86_64-linux", OS_LINUX, ARCH_X64, 8, 4, true}; }
   else if (!strcmp(name, "x86_64-windows") || !strcmp(name, "x86_64-w64-mingw32") || !strcmp(name, "x86_64-windows-msvc")) { tgt = (Target){"x86_64-windows", OS_WINDOWS, ARCH_X64, 4, 2, true}; }
   else if (!strcmp(name, "aarch64-linux") || !strcmp(name, "aarch64-linux-gnu")) { tgt = (Target){"aarch64-linux", OS_LINUX, ARCH_A64, 8, 4, false}; }
-  else if (!strcmp(name, "riscv64-linux") || !strcmp(name, "riscv64-linux-gnu")) { tgt = (Target){"riscv64-linux", OS_LINUX, ARCH_RV64, 8, 4, true}; }
+  else if (!strcmp(name, "riscv64-linux") || !strcmp(name, "riscv64-linux-gnu")) { tgt = (Target){"riscv64-linux", OS_LINUX, ARCH_RV64, 8, 4, false}; }
   else if (!strcmp(name, "x86_64-macos") || !strcmp(name, "x86_64-apple-darwin")) { tgt = (Target){"x86_64-macos", OS_MACOS, ARCH_X64, 8, 4, true}; }
   else if (!strcmp(name, "aarch64-macos") || !strcmp(name, "arm64-macos") || !strcmp(name, "aarch64-apple-darwin")) { tgt = (Target){"aarch64-macos", OS_MACOS, ARCH_A64, 8, 4, true}; }
   else fatal("unsupported target '%s'", name);
@@ -65,9 +71,10 @@ static void defi(const char *n, long long v) { char b[64]; snprintf(b, sizeof b,
 
 static void predefined(void) {
   bool lp64 = tgt.long_size == 8;
-  def("__STDC__", "1"); def("__STDC_VERSION__", "201112L"); def("__STDC_HOSTED__", "1");
-  def("__STDC_UTF_16__", "1"); def("__STDC_UTF_32__", "1"); def("__STDC_NO_ATOMICS__", "1"); def("__STDC_NO_THREADS__", "1");
-  def("__STDC_NO_COMPLEX__", "1"); def("__STDC_NO_VLA__", "1");
+  def("__STDC__", "1"); if (opt_std_version) def("__STDC_VERSION__", opt_std_version); def("__STDC_HOSTED__", opt_freestanding ? "0" : "1");
+  if (opt_strict_ansi) def("__STRICT_ANSI__", "1");
+  def("__STDC_UTF_16__", "1"); def("__STDC_UTF_32__", "1"); def("__STDC_NO_THREADS__", "1");
+  def("__STDC_NO_COMPLEX__", "1");
   def("__rcc__", "1"); def("__RCC__", "1"); def("__raicho__", "1");
   def("__CHAR_BIT__", "8");
   def("__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__"); def("__ORDER_LITTLE_ENDIAN__", "1234"); def("__ORDER_BIG_ENDIAN__", "4321");
@@ -218,6 +225,7 @@ static void setup_macros(void) {
   }
 }
 
+static const char *g_dep_base, *g_dep_target;
 static rch_module *compile_c(const char *path, bool dump_pp, FILE *ppout, const char *dep_target, bool deps_only) {
   Tok *t;
   rch_module *m;
@@ -225,13 +233,45 @@ static rch_module *compile_c(const char *path, bool dump_pp, FILE *ppout, const 
   t = preprocess_file(path);
   if (!t) { fprintf(stderr, "rcc: error: cannot read '%s': %s\n", path, strerror(errno)); return NULL; }
   if (nerrors) return NULL;
-  if (deps_only) { pp_dump_deps(stdout, dep_target); return NULL; }
+  if (deps_only) { pp_dump_deps(stdout, dep_opt.target ? dep_opt.target : dep_target, dep_opt.sys_ok, dep_opt.phony); return NULL; }
+  if (dep_opt.on) {
+    const char *df = dep_opt.file ? dep_opt.file : replace_ext(g_dep_base ? g_dep_base : base_name(path), ".d");
+    FILE *f = fopen(df, "w");
+    if (!f) fprintf(stderr, "rcc: warning: cannot write dependency file '%s'\n", df);
+    else { pp_dump_deps(f, dep_opt.target ? dep_opt.target : g_dep_target ? g_dep_target : replace_ext(base_name(path), ".o"), dep_opt.sys_ok, dep_opt.phony); fclose(f); }
+  }
   if (dump_pp) { pp_output_text(ppout, t); return NULL; }
   parse_unit(t);
   if (nerrors) return NULL;
   m = codegen_unit(path, opt_debug);
   if (nerrors) return NULL;
   return m;
+}
+
+static Vec g_tmpfiles;
+static const char *shell_quote(const char *a) {
+  size_t n = strlen(a), k = 0, i;
+  char *r = xmalloc(n * 4 + 3);
+  r[k++] = '\'';
+  for (i = 0; i < n; i++) { if (a[i] == '\'') { memcpy(r + k, "'\\''", 4); k += 4; } else r[k++] = a[i]; }
+  r[k++] = '\'';
+  r[k] = 0;
+  return r;
+}
+/* .s/.S files are assembled by the system toolchain */
+static int assemble_file(const char *src, const char *obj, Vec *ipaths, Vec *defs) {
+  const char *cands[] = {getenv("CC"), "cc", "gcc", "clang", NULL};
+  int ci, k;
+  for (ci = 0; ci < 4; ci++) {
+    char cmd[4096];
+    size_t l;
+    if (!cands[ci] || !cands[ci][0]) continue;
+    snprintf(cmd, sizeof cmd, "%s -c -x assembler-with-cpp %s -o %s", cands[ci], shell_quote(src), shell_quote(obj));
+    for (k = 0; k < ipaths->n; k++) { l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " -I%s", shell_quote(ipaths->d[k])); }
+    for (k = 0; k < defs->n; k++) { l = strlen(cmd); snprintf(cmd + l, sizeof cmd - l, " -%c%s", ((char *)defs->d[k])[0], shell_quote((char *)defs->d[k] + 1)); }
+    if (system(cmd) == 0) return 0;
+  }
+  return 1;
 }
 
 /* link through the system C compiler: write an object and let cc finish the job */
@@ -259,7 +299,7 @@ static int system_link(rch_obj *obj, const char *o, Vec *ldflags) {
   return 1;
 }
 
-int rcc_main(int argc, char **argv) {
+static int rcc_main_impl(int argc, char **argv) {
   const char *out = NULL;
   Vec inputs = {0}, objs = {0}, libdirs = {0}, libs = {0}, forced = {0}, ldflags = {0};
   bool c_only = false, emit_ir = false, emit_rchb = false, pp_only = false, mdeps = false, kernel = false, no_unwind = false;
@@ -268,20 +308,29 @@ int rcc_main(int argc, char **argv) {
   const char *incdir = NULL;
   Vec ipaths = {0}, spaths = {0}, defs = {0};
   bool nostdinc = false;
+  int lang = 0, n_linkobjs = 0;
+  Vec asm_inputs = {0};
   (void)libdirs; (void)libs; (void)objs;
 
   for (i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strcmp(a, "--version") || !strcmp(a, "-v") ) { puts(VERSION); if (argc == 2) return 0; continue; }
     if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(); return 0; }
+    if (!strcmp(a, "-dumpmachine")) { set_target(target ? target : host_target()); puts(tgt.os == OS_WINDOWS ? "x86_64-w64-mingw32" : tgt.os == OS_MACOS ? (tgt.arch == ARCH_A64 ? "arm64-apple-darwin" : "x86_64-apple-darwin") : tgt.arch == ARCH_A64 ? "aarch64-linux-gnu" : tgt.arch == ARCH_RV64 ? "riscv64-linux-gnu" : "x86_64-linux-gnu"); return 0; }
+    if (!strcmp(a, "-dumpversion")) { puts("4.2.1"); return 0; }
     if (!strcmp(a, "-o") && i + 1 < argc) { out = argv[++i]; continue; }
     if (!strncmp(a, "-o", 2) && a[2]) { out = a + 2; continue; }
     if (!strcmp(a, "-c")) { c_only = true; continue; }
     if (!strcmp(a, "-S")) { emit_ir = true; continue; }
     if (!strcmp(a, "-emit-rchb")) { emit_rchb = true; continue; }
     if (!strcmp(a, "-E")) { pp_only = true; continue; }
-    if (!strcmp(a, "-M") || !strcmp(a, "-MM")) { mdeps = true; continue; }
-    if (!strcmp(a, "-MD") || !strcmp(a, "-MMD") || !strcmp(a, "-MP") || !strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) { if (!strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ")) i++; continue; }
+    if (!strcmp(a, "-M") || !strcmp(a, "-MM")) { mdeps = true; dep_opt.sys_ok = !strcmp(a, "-M"); continue; }
+    if (!strcmp(a, "-MD") || !strcmp(a, "-MMD")) { dep_opt.on = true; dep_opt.sys_ok = !strcmp(a, "-MD"); continue; }
+    if (!strcmp(a, "-MP")) { dep_opt.phony = true; continue; }
+    if (!strcmp(a, "-MG")) continue;
+    if (!strcmp(a, "-MF") && i + 1 < argc) { dep_opt.file = argv[++i]; continue; }
+    if (!strncmp(a, "-MF", 3) && a[3]) { dep_opt.file = a + 3; continue; }
+    if ((!strcmp(a, "-MT") || !strcmp(a, "-MQ")) && i + 1 < argc) { dep_opt.target = argv[++i]; continue; }
     if (!strncmp(a, "-I", 2)) { VPUSH(ipaths, a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : "")); continue; }
     if (!strcmp(a, "-isystem") || !strcmp(a, "-idirafter") || !strcmp(a, "-iquote")) { if (i + 1 < argc) VPUSH(spaths, argv[++i]); continue; }
     if (!strncmp(a, "-D", 2)) { VPUSH(defs, xfmt("D%s", a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : ""))); continue; }
@@ -295,24 +344,77 @@ int rcc_main(int argc, char **argv) {
     if (a[0] == '-' && a[1] == 'O') { olevel = a[2] == '0' ? 0 : a[2] == '1' ? 1 : a[2] == '2' ? 2 : a[2] == '3' ? 3 : a[2] == 's' || a[2] == 'z' ? 2 : a[2] == 0 ? 1 : 1; continue; }
     if (!strcmp(a, "-target") || !strcmp(a, "--target")) { if (i + 1 < argc) target = argv[++i]; continue; }
     if (!strncmp(a, "--target=", 9)) { target = a + 9; continue; }
-    if (!strcmp(a, "--kernel") || !strcmp(a, "-ffreestanding")) { kernel = true; continue; }
+    if (!strcmp(a, "--kernel")) { kernel = true; continue; }
+    if (!strcmp(a, "-ffreestanding")) { opt_freestanding = true; continue; }
+    if (!strcmp(a, "-fhosted")) { opt_freestanding = false; continue; }
     if (!strcmp(a, "-fno-asynchronous-unwind-tables") || !strcmp(a, "-fno-unwind-tables") || !strcmp(a, "--no-unwind")) { no_unwind = true; continue; }
-    if (!strcmp(a, "-w") || !strcmp(a, "-Wall") || !strcmp(a, "-Wextra") || !strcmp(a, "-pedantic") || !strcmp(a, "-Werror") ||
-        !strncmp(a, "-W", 2) || !strncmp(a, "-std=", 5) || !strncmp(a, "-f", 2) || !strncmp(a, "-m", 2) || !strcmp(a, "-pipe") ||
-        !strcmp(a, "-static") || !strcmp(a, "-shared") || !strcmp(a, "-pthread") || !strcmp(a, "-x") || !strcmp(a, "-no-pie") || !strcmp(a, "-pie")) {
-      if (!strcmp(a, "-x") && i + 1 < argc) i++;
+    if (!strcmp(a, "-fsigned-char")) { opt_char_signed = 1; continue; }
+    if (!strcmp(a, "-funsigned-char")) { opt_char_signed = 0; continue; }
+    if (!strcmp(a, "-fvisibility=hidden") || !strcmp(a, "-fvisibility=internal")) { opt_default_vis = 1; continue; }
+    if (!strcmp(a, "-fvisibility=default")) { opt_default_vis = 0; continue; }
+    if (!strcmp(a, "-fvisibility=protected")) { opt_default_vis = 2; continue; }
+    if (!strncmp(a, "-fopenmp", 8) || !strncmp(a, "-fsanitize", 10)) { fprintf(stderr, "rcc: warning: '%s' is not supported and has no effect\n", a); continue; }
+    if (!strcmp(a, "-w")) { opt_nowarn = true; continue; }
+    if (!strcmp(a, "-Werror")) { opt_werror = true; continue; }
+    if (!strcmp(a, "-Wno-error")) { opt_werror = false; continue; }
+    if (!strcmp(a, "-pedantic-errors")) { opt_werror = true; continue; }
+    if (!strcmp(a, "-ansi")) { opt_std_version = NULL; opt_strict_ansi = true; continue; }
+    if (!strncmp(a, "-std=", 5)) {
+      const char *v = a + 5;
+      bool gnu = !strncmp(v, "gnu", 3);
+      const char *n = gnu ? v + 3 : !strncmp(v, "iso9899:", 8) ? v + 8 : !strncmp(v, "c", 1) ? v + 1 : v;
+      opt_strict_ansi = !gnu;
+      if (!strcmp(n, "89") || !strcmp(n, "90") || !strcmp(n, "1990")) opt_std_version = NULL;
+      else if (!strcmp(n, "99") || !strcmp(n, "9x") || !strcmp(n, "1999")) opt_std_version = "199901L";
+      else if (!strcmp(n, "11") || !strcmp(n, "1x") || !strcmp(n, "2011")) opt_std_version = "201112L";
+      else if (!strcmp(n, "17") || !strcmp(n, "18") || !strcmp(n, "2017") || !strcmp(n, "2018")) opt_std_version = "201710L";
+      else if (!strcmp(n, "2x") || !strcmp(n, "23") || !strcmp(n, "2y")) opt_std_version = "202311L";
+      else if (!strcmp(n, "199409")) opt_std_version = "199409L";
+      else if (!strncmp(v, "c++", 3) || !strncmp(v, "gnu++", 5)) fatal("C++ is not supported (option '%s')", a);
+      else fprintf(stderr, "rcc: warning: unknown language standard '%s' ignored\n", v);
       continue;
     }
+    if (!strcmp(a, "-m32") || !strcmp(a, "-mx32") || !strcmp(a, "-m16")) fatal("option '%s': 32-bit and 16-bit code generation is not supported", a);
+    if (!strcmp(a, "-pthread")) { VPUSH(defs, "D_REENTRANT"); VPUSH(ldflags, a); continue; }
+    if (!strcmp(a, "-static") || !strcmp(a, "-shared") || !strcmp(a, "-static-pie") || !strcmp(a, "-pie") || !strcmp(a, "-no-pie") ||
+        !strcmp(a, "-rdynamic") || !strcmp(a, "-nostdlib") || !strcmp(a, "-nostartfiles") || !strcmp(a, "-nodefaultlibs") ||
+        !strcmp(a, "-s") || !strcmp(a, "-static-libgcc") || !strcmp(a, "-Bstatic") || !strcmp(a, "-Bdynamic") || !strcmp(a, "-symbolic") ||
+        !strncmp(a, "-Wl,", 4) || !strncmp(a, "-fuse-ld=", 9) || !strncmp(a, "--sysroot=", 10)) {
+      VPUSH(ldflags, a);
+      continue;
+    }
+    if (!strcmp(a, "-Xlinker") || !strcmp(a, "-z") || !strcmp(a, "-T") || !strcmp(a, "-u") || !strcmp(a, "-framework") || !strcmp(a, "-rpath") || !strcmp(a, "-arch")) {
+      VPUSH(ldflags, a);
+      if (i + 1 < argc) VPUSH(ldflags, argv[++i]);
+      continue;
+    }
+    if (!strcmp(a, "-x") && i + 1 < argc) { const char *l = argv[++i]; lang = !strcmp(l, "none") ? 0 : !strncmp(l, "assembler", 9) ? 2 : !strcmp(l, "c") || !strcmp(l, "c-header") ? 1 : -1; if (lang < 0) fatal("language '%s' is not supported", l); continue; }
+    if (!strncmp(a, "-x", 2) && a[2]) { lang = !strcmp(a + 2, "c") ? 1 : !strncmp(a + 2, "assembler", 9) ? 2 : 0; continue; }
+    if (!strncmp(a, "-W", 2) || !strncmp(a, "-f", 2) || !strncmp(a, "-m", 2) || !strcmp(a, "-pipe") || !strcmp(a, "-pedantic") || !strcmp(a, "-undef") || !strcmp(a, "-P") || !strcmp(a, "-C")) {
+      continue;
+    }
+    if (!strcmp(a, "-isysroot") || !strcmp(a, "-imacros") || !strcmp(a, "-iprefix") || !strcmp(a, "-iwithprefix")) { if (i + 1 < argc) i++; continue; }
     if (!strncmp(a, "-l", 2)) { VPUSH(ldflags, a); continue; }
     if (!strncmp(a, "-L", 2)) { VPUSH(ldflags, a); continue; }
     if (a[0] == '-' && a[1]) { fprintf(stderr, "rcc: warning: unknown option '%s' ignored\n", a); continue; }
-    if (ends_with(a, ".o") || ends_with(a, ".obj") || ends_with(a, ".a") || ends_with(a, ".lib") || ends_with(a, ".so") || ends_with(a, ".dll") || ends_with(a, ".dylib")) { VPUSH(ldflags, a); continue; }
+    if (ends_with(a, ".o") || ends_with(a, ".obj") || ends_with(a, ".a") || ends_with(a, ".lib") || ends_with(a, ".so") || ends_with(a, ".dll") || ends_with(a, ".dylib")) { VPUSH(ldflags, a); n_linkobjs++; continue; }
+    if (lang == 2 || ends_with(a, ".s") || ends_with(a, ".S") || ends_with(a, ".sx") || ends_with(a, ".asm")) { VPUSH(asm_inputs, a); continue; }
     VPUSH(inputs, a);
+  }
+  if (asm_inputs.n) {
+    int ak;
+    for (ak = 0; ak < asm_inputs.n; ak++) {
+      const char *src = asm_inputs.d[ak];
+      const char *obj = c_only ? ((asm_inputs.n == 1 && !inputs.n && out) ? out : replace_ext(base_name(src), ".o"))
+                               : xfmt("%s.%d.asm.rcc.o", out ? out : "a.out", ak);
+      if (assemble_file(src, obj, &ipaths, &defs)) { fprintf(stderr, "rcc: error: assembling '%s' failed\n", src); return 1; }
+      if (!c_only) { VPUSH(ldflags, obj); VPUSH(g_tmpfiles, obj); n_linkobjs++; }
+    }
+    if (c_only && !inputs.n) return 0;
   }
   if (!inputs.n && ldflags.n && !c_only) {
     /* only objects/libraries: hand the link to the system toolchain */
-    int has_obj = 0;
-    for (i = 0; i < ldflags.n; i++) if (((char *)ldflags.d[i])[0] != '-') has_obj = 1;
+    int has_obj = n_linkobjs > 0;
     if (has_obj) return system_link(NULL, out ? out : "a.out", &ldflags) ? 1 : 0;
   }
   if (!inputs.n) { usage(); return 1; }
@@ -325,17 +427,19 @@ int rcc_main(int argc, char **argv) {
       for (k = 0; k < argc; k++) {
         bool is_input = false;
         for (j = 0; j < inputs.n; j++) if (argv[k] == inputs.d[j]) is_input = true;
+        for (j = 0; j < asm_inputs.n; j++) if (argv[k] == asm_inputs.d[j]) is_input = true;
         if (is_input && argv[k] != inputs.d[i]) continue;
         if (out && !strcmp(argv[k], "-o")) { k++; continue; }
         av[n++] = argv[k];
       }
       av[n] = NULL;
-      rc |= rcc_main(n, av);
+      rc |= rcc_main_impl(n, av);
     }
     return rc;
   }
 
   set_target(target ? target : host_target());
+  if (opt_char_signed >= 0) tgt.char_signed = opt_char_signed != 0;
   types_init();
   g_defs = &defs;
   pp_init();
@@ -359,6 +463,7 @@ int rcc_main(int argc, char **argv) {
     if (incdir && is_dir(incdir)) pp_add_include(xfmt("%s/fallback", incdir), 1); /* declarations for hosts without a C library */
   }
   pp_prelude = prelude_src;
+  if (dep_opt.on && c_only && out) { g_dep_base = out; g_dep_target = out; }
 
   if (pp_only || mdeps) {
     for (i = 0; i < inputs.n; i++) {
@@ -482,4 +587,11 @@ int rcc_main(int argc, char **argv) {
     }
   }
   return nerrors ? 1 : 0;
+}
+
+int rcc_main(int argc, char **argv) {
+  int rc = rcc_main_impl(argc, argv), i;
+  for (i = 0; i < g_tmpfiles.n; i++) remove((char *)g_tmpfiles.d[i]);
+  g_tmpfiles.n = 0;
+  return rc;
 }

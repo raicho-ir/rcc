@@ -124,6 +124,25 @@ static Node *arith_bin(BinOp op, Node *l, Node *r, Loc loc) {
   { Node *n = new_binary(op, l, r, loc); n->ty = op >= B_EQ ? ty_int : l->ty; return n; }
 }
 
+static int ptr_elem_size(Type *t);
+bool type_is_vla(Type *t) {
+  Type *u = unqual(t);
+  return u->k == TY_ARRAY && (u->vla_len || type_is_vla(u->base));
+}
+Node *type_size_node(Type *t, Loc loc) {
+  Type *u = unqual(t);
+  if (u->k == TY_ARRAY && type_is_vla(u)) {
+    Node *len = u->vla_len ? new_cast(rvalue(u->vla_len), size_t_ty()) : new_num(u->len, size_t_ty(), loc);
+    return new_cast(new_binary(B_MUL, len, type_size_node(u->base, loc), loc), size_t_ty());
+  }
+  return new_num(u->size, size_t_ty(), loc);
+}
+Node *parse_cond_expr(void) { return cond_expr(); }
+static Node *elem_scale(Type *t, Loc loc) {
+  Type *b = unqual(t)->base;
+  if (type_is_vla(b)) return new_cast(type_size_node(b, loc), ty_long->size == 8 ? ty_long : ty_llong);
+  return new_long(ptr_elem_size(t), loc);
+}
 static int ptr_elem_size(Type *t) {
   Type *b = unqual(t)->base;
   if (unqual(b)->k == TY_VOID || unqual(b)->k == TY_FUNC) return 1;
@@ -136,10 +155,10 @@ Node *new_add(Node *l, Node *r, Loc loc) {
   if (unqual(l->ty)->k != TY_PTR && unqual(r->ty)->k == TY_PTR) { Node *t = l; l = r; r = t; }
   if (unqual(l->ty)->k == TY_PTR && is_integer(unqual(r->ty))) {
     Node *n;
-    if (unqual(unqual(l->ty)->base)->size == 0 && unqual(unqual(l->ty)->base)->k != TY_VOID && unqual(unqual(l->ty)->base)->k != TY_FUNC)
+    if (unqual(unqual(l->ty)->base)->size == 0 && unqual(unqual(l->ty)->base)->k != TY_VOID && unqual(unqual(l->ty)->base)->k != TY_FUNC && !type_is_vla(unqual(l->ty)->base))
       error_at(loc, "arithmetic on pointer to incomplete type");
     r = new_cast(r, ty_long->size == 8 ? ty_long : ty_llong);
-    r = arith_bin(B_MUL, r, new_long(ptr_elem_size(l->ty), loc), loc);
+    r = arith_bin(B_MUL, r, elem_scale(l->ty, loc), loc);
     n = new_binary(B_ADD, l, r, loc);
     n->ty = l->ty;
     return n;
@@ -154,7 +173,7 @@ Node *new_sub(Node *l, Node *r, Loc loc) {
   if (unqual(l->ty)->k == TY_PTR && is_integer(unqual(r->ty))) {
     Node *n;
     r = new_cast(r, ty_long->size == 8 ? ty_long : ty_llong);
-    r = arith_bin(B_MUL, r, new_long(ptr_elem_size(l->ty), loc), loc);
+    r = arith_bin(B_MUL, r, elem_scale(l->ty, loc), loc);
     n = new_binary(B_SUB, l, r, loc);
     n->ty = l->ty;
     return n;
@@ -162,7 +181,7 @@ Node *new_sub(Node *l, Node *r, Loc loc) {
   if (unqual(l->ty)->k == TY_PTR && unqual(r->ty)->k == TY_PTR) {
     Node *n = new_binary(B_SUB, new_cast(l, ty_long->size == 8 ? ty_long : ty_llong), new_cast(r, ty_long->size == 8 ? ty_long : ty_llong), loc);
     n->ty = ty_long->size == 8 ? ty_long : ty_llong;
-    return arith_bin(B_DIV, n, new_long(ptr_elem_size(l->ty), loc), loc);
+    return arith_bin(B_DIV, n, elem_scale(l->ty, loc), loc);
   }
   error_at(loc, "invalid operands to binary '-'");
   return new_num(0, ty_int, loc);
@@ -568,7 +587,7 @@ static Node *to_opassign(BinOp op, Node *l, Node *r, Loc loc) {
   n->ty = lt;
   if (lt->k == TY_PTR && (op == B_ADD || op == B_SUB)) {
     r = new_cast(r, ty_long->size == 8 ? ty_long : ty_llong);
-    r = arith_bin(B_MUL, r, new_long(ptr_elem_size(lt), loc), loc);
+    r = arith_bin(B_MUL, r, elem_scale(lt, loc), loc);
     n->fn_ty = lt;
   } else if (op == B_SHL || op == B_SHR) {
     n->fn_ty = int_promote(lt);
@@ -764,6 +783,11 @@ static Node *new_incdec(Node *l, int step, bool post, Loc loc) {
   Type *t = unqual(l->ty);
   need_lvalue(l);
   if (!is_scalar(t)) error_at(loc, "invalid operand to increment/decrement");
+  if (t->k == TY_PTR && type_is_vla(t->base)) { /* runtime element size: lower to p += 1 */
+    Node *one = new_num(1, ty_int, loc), *as = to_opassign(step > 0 ? B_ADD : B_SUB, l, one, loc);
+    if (!post) return as;
+    return step > 0 ? new_sub(as, new_num(1, ty_int, loc), loc) : new_add(as, new_num(1, ty_int, loc), loc);
+  }
   n->lhs = l;
   n->ty = t;
   n->ival = t->k == TY_PTR ? (int64_t)step * ptr_elem_size(t) : step;
@@ -846,8 +870,7 @@ Node *unary_expr(void) {
     }
     if (unqual(t)->k == TY_FUNC) return new_num(1, size_t_ty(), loc);
     if (unqual(t)->k == TY_VOID) return new_num(1, size_t_ty(), loc);
-    if (unqual(t)->k == TY_ARRAY && unqual(t)->vla_len)
-      return new_cast(new_binary(B_MUL, new_cast(unqual(t)->vla_len, size_t_ty()), new_num(unqual(unqual(t)->base)->size, size_t_ty(), loc), loc), size_t_ty());
+    if (type_is_vla(t)) return type_size_node(t, loc);
     if (unqual(t)->size == 0 && is_aggregate(unqual(t)) && !unqual(t)->complete) error_at(loc, "invalid application of 'sizeof' to incomplete type");
     return new_num(unqual(t)->size, size_t_ty(), loc);
   }
