@@ -118,7 +118,7 @@ static Tok *stringize(Tok *hash_tok, Tok *arg) {
     char *q = NULL;
     const char *s = t->s;
     int n = t->len;
-    if (t->k == T_STR || t->k == T_CHR) { q = quote_text(t->s, t->len); s = q; n = (int)strlen(q); }
+    if (t->k == T_STR || t->k == T_CHR) { q = quote_text(t->s, t->len); s = q + 1; n = (int)strlen(q) - 2; }
     if (len + (size_t)n + 2 > cap) { size_t nc = (len + (size_t)n + 2) * 2; buf = xrealloc(buf, cap, nc); cap = nc; }
     if (t != arg && t->sp) buf[len++] = ' ';
     for (i = 0; i < (size_t)n; i++) buf[len++] = s[i];

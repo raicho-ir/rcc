@@ -77,7 +77,6 @@ static void predefined(void) {
   def("__SIZEOF_POINTER__", "8"); def("__SIZEOF_SIZE_T__", "8"); def("__SIZEOF_WCHAR_T__", tgt.wchar_size == 2 ? "2" : "4");
   def("__SIZEOF_PTRDIFF_T__", "8");
   def("__SIZEOF_LONG__", lp64 ? "8" : "4");
-  if (lp64 || tgt.os == OS_WINDOWS) def("__SIZEOF_INT128__", "16");
   def("__INT_MAX__", "2147483647"); def("__SCHAR_MAX__", "127"); def("__SHRT_MAX__", "32767");
   def("__LONG_LONG_MAX__", "9223372036854775807LL"); def("__LONG_MAX__", lp64 ? "9223372036854775807L" : "2147483647L");
   def("__INT8_TYPE__", "signed char"); def("__INT16_TYPE__", "short"); def("__INT32_TYPE__", "int"); def("__INT64_TYPE__", lp64 ? "long" : "long long");
