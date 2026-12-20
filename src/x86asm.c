@@ -14,16 +14,33 @@ typedef struct { uint8_t *d; size_t n, cap; } Buf;
 static void bput(Buf *b, int c) { if (b->n == b->cap) { b->cap = b->cap ? b->cap * 2 : 256; b->d = realloc(b->d, b->cap); } b->d[b->n++] = (uint8_t)c; }
 static void bint(Buf *b, int64_t v, int n) { int i; for (i = 0; i < n; i++) bput(b, (int)((v >> (8 * i)) & 0xff)); }
 
-typedef struct { char *name; size_t off; } Label;
-typedef struct { size_t pos; char *name; int dir; /* 0 named, +1 forward, -1 backward */ } Fix;
+typedef struct { char *name; int sec; size_t off; } Label;
+typedef struct { int sec; size_t pos; char *name; int dir; int64_t add; } Fix;   /* rel32 branch to a label */
+typedef struct { int sec; size_t pos; int size; char *sym, *minus; int64_t add; } DFix;  /* data word holding an expression */
+typedef struct { int sec; size_t pos; char *sym; int kind; int64_t addend; bool pcrel; } Rel;
+typedef struct { char *name; Buf buf; int kind; unsigned flags; unsigned align; } Sec;
+typedef struct { char *name; int bind, type, vis; uint64_t size; bool is_const; int64_t cval; bool tbd_size; } Sym;
+typedef struct { char *name; int64_t v; } Cst;
 
 typedef struct {
-  Buf code;
+  Sec *secs; int nsecs, capsecs;
+  int cur, prev;
+  int stack[16], nstack;
+  Buf *cb;
   Label *labels; int nl, capl;
   Fix *fixes; int nf, capf;
+  DFix *dfix; int ndf, capdf;
+  Rel *rels; int nrels, caprels;
+  Sym *syms; int nsyms, capsyms;
+  Cst *consts; int ncs, capcs;
+  bool obj;
+  char *imm_sym; int imm_mod; int64_t imm_add; bool imm_used;
   char err[256];
   bool failed;
 } Asm;
+
+enum { M_NONE, M_PLT, M_GOTPCREL, M_TLSGD, M_TLSLD, M_GOTTPOFF, M_TPOFF, M_DTPOFF };
+enum { RK_PC32 = 0, RK_CALL = 1, RK_ABS64 = 2, RK_ABS32 = 3, RK_GOTPC32 = 4, RK_TLS_GD = 7, RK_TLS_LD = 8, RK_TLS_IE = 9, RK_TLS_LE = 10, RK_DTPOFF = 11, RK_ABS32S = 19 };
 
 static void fail(Asm *a, const char *fmt, const char *s) { if (!a->failed) { snprintf(a->err, sizeof a->err, fmt, s ? s : ""); a->failed = true; } }
 
@@ -41,6 +58,7 @@ typedef struct {
   bool a32;              /* 32-bit address registers (0x67 prefix) */
   bool star;             /* indirect jump/call operand (*%rax / *(%rax)) */
   char *label; int ldir;
+  char *sym; int mod;     /* symbol reference (memory/immediate/branch) and its @modifier */
 } Opd;
 
 static const char *R64[] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
@@ -134,6 +152,71 @@ static bool is_numlabel_ref(const char *s, int *dir) {
   return false;
 }
 
+
+static int find_const(Asm *a, const char *n, int64_t *v) {
+  int i;
+  for (i = 0; i < a->ncs; i++) if (!strcmp(a->consts[i].name, n)) { *v = a->consts[i].v; return 1; }
+  return 0;
+}
+static Sym *sym_get(Asm *a, const char *name, bool create) {
+  int i;
+  for (i = 0; i < a->nsyms; i++) if (!strcmp(a->syms[i].name, name)) return &a->syms[i];
+  if (!create) return NULL;
+  if (a->nsyms == a->capsyms) { a->capsyms = a->capsyms ? a->capsyms * 2 : 32; a->syms = realloc(a->syms, (size_t)a->capsyms * sizeof(Sym)); }
+  memset(&a->syms[a->nsyms], 0, sizeof(Sym));
+  a->syms[a->nsyms].name = strdup(name);
+  a->syms[a->nsyms].bind = 0;
+  return &a->syms[a->nsyms++];
+}
+static void add_rel(Asm *a, size_t pos, const char *sym, int kind, int64_t addend, bool pcrel) {
+  Rel r;
+  if (a->nrels == a->caprels) { a->caprels = a->caprels ? a->caprels * 2 : 32; a->rels = realloc(a->rels, (size_t)a->caprels * sizeof r); }
+  r.sec = a->cur; r.pos = pos; r.sym = strdup(sym); r.kind = kind; r.addend = addend; r.pcrel = pcrel;
+  a->rels[a->nrels++] = r;
+}
+static bool is_sym_start(int c) { return isalpha(c) || c == '_' || c == '.' || c == '$'; }
+static int parse_mod(const char *m) {
+  if (!strcasecmp(m, "PLT")) return M_PLT;
+  if (!strcasecmp(m, "GOTPCREL") || !strcasecmp(m, "GOTPCRELX") || !strcasecmp(m, "REX_GOTPCRELX")) return M_GOTPCREL;
+  if (!strcasecmp(m, "TLSGD")) return M_TLSGD;
+  if (!strcasecmp(m, "TLSLD")) return M_TLSLD;
+  if (!strcasecmp(m, "GOTTPOFF")) return M_GOTTPOFF;
+  if (!strcasecmp(m, "TPOFF")) return M_TPOFF;
+  if (!strcasecmp(m, "DTPOFF")) return M_DTPOFF;
+  return -1;
+}
+/* "name[@MOD][+-expr]"  ->  symbol, addend, modifier.  Names that are .set constants fold into the addend. */
+static bool split_sym(Asm *a, const char *s, char **sym, int64_t *add, int *mod) {
+  const char *p = s;
+  char name[256];
+  size_t n = 0;
+  Ex e;
+  int64_t cv;
+  *sym = NULL; *add = 0; *mod = M_NONE;
+  while (*p == ' ' || *p == '\t') p++;
+  if (!is_sym_start((unsigned char)*p)) return false;
+  while ((isalnum((unsigned char)*p) || *p == '_' || *p == '.' || *p == '$') && n < sizeof name - 1) name[n++] = *p++;
+  name[n] = 0;
+  if (*p == '@') {
+    char m[32]; size_t k = 0;
+    p++;
+    while (isalnum((unsigned char)*p) || *p == '_') { if (k < sizeof m - 1) m[k++] = *p; p++; }
+    m[k] = 0;
+    *mod = parse_mod(m);
+    if (*mod < 0) { fail(a, "unsupported relocation modifier '@%s'", m); return false; }
+  }
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p) {
+    e.p = p; e.bad = false;
+    *add = ex_or(&e);
+    ex_ws(&e);
+    if (e.bad || *e.p) { fail(a, "bad symbol expression '%s'", s); return false; }
+  }
+  if (find_const(a, name, &cv)) { *add += cv; return true; }
+  *sym = strdup(name);
+  return true;
+}
+
 static bool parse_opd(Asm *a, char *s, Opd *o) {
   char *p;
   memset(o, 0, sizeof *o);
@@ -141,6 +224,14 @@ static bool parse_opd(Asm *a, char *s, Opd *o) {
   s = trim(s);
   if (*s == '*') { o->star = true; s = trim(s + 1); }
   if (!*s) { o->kind = O_NONE; return true; }
+  if (*s == '$' && is_sym_start((unsigned char)s[1])) {
+    char *sy; int64_t ad; int md;
+    if (!split_sym(a, s + 1, &sy, &ad, &md)) return false;
+    o->kind = O_IMM; o->imm = ad; o->sym = sy; o->mod = md;
+    if (sy) o->imm = 0x7ffffff0;   /* never fits an 8-bit immediate; the real addend travels in disp */
+    o->disp = ad;
+    return true;
+  }
   if (*s == '$') {
     Ex e;
     e.p = s + 1; e.bad = false;
@@ -175,21 +266,17 @@ static bool parse_opd(Asm *a, char *s, Opd *o) {
         ex_ws(&e);
         if (e.bad || *e.p) { *dend = save; fail(a, "bad displacement '%s'", s); return false; }
       } else {
-        /* a symbol: only valid as a jump/call target (local label) */
-        size_t l = strlen(ds);
-        if (!p) {
-          o->kind = O_LABEL;
-          o->label = strdup(ds);
-          o->ldir = 0;
-          if (l >= 2 && isdigit((unsigned char)ds[0]) == 0) {}
-          *dend = save;
-          return true;
-        }
+        /* symbolic displacement or (without parentheses) a branch target / absolute address */
+        char *sy; int64_t ad; int md;
         *dend = save;
-        fail(a, "symbol references are not supported in inline assembly ('%s')", ds);
-        return false;
+        { char tmp = *dend; *dend = 0; if (!split_sym(a, ds, &sy, &ad, &md)) { *dend = tmp; return false; } *dend = tmp; }
+        if (!sy) { o->disp = ad; goto after_disp; }
+        o->sym = sy; o->mod = md; o->disp = ad;
+        if (!p) { o->kind = O_LABEL; o->label = sy; o->ldir = 0; return true; }
+        goto after_disp;
       }
     }
+    after_disp:
     *dend = save;
   }
   if (p) {
@@ -224,13 +311,22 @@ static bool parse_opd(Asm *a, char *s, Opd *o) {
 static bool fits8(int64_t v) { return v >= -128 && v <= 127; }
 static bool fits32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
+static void disp32(Asm *a, const Opd *rm) {
+  Buf *b = a->cb;
+  if (rm->sym) {
+    int kind = rm->mod == M_TPOFF ? RK_TLS_LE : rm->mod == M_DTPOFF ? RK_DTPOFF : RK_ABS32S;
+    add_rel(a, b->n, rm->sym, kind, rm->disp, false);
+    bint(b, 0, 4);
+  } else bint(b, rm->disp, 4);
+}
+
 /* emit [prefixes][REX][opcode][modrm...] with `regf` in the ModRM reg field and `rm` as register or memory */
 static void emit_rm(Asm *a, int opsz, const uint8_t *opc, int nopc, int regf, bool regf_is_reg, bool regf_byte_rex, const Opd *rm, int pfx, bool force_rex)
 {
   uint8_t rex = 0;
   bool need = force_rex;
   int mod, rmv;
-  Buf *b = &a->code;
+  Buf *b = a->cb;
   if (opsz == 8) { rex |= 8; need = true; }
   if (regf_is_reg && regf >= 8) { rex |= 4; need = true; }
   if (regf_is_reg && regf_byte_rex && regf >= 4 && regf < 8) need = true;
@@ -248,9 +344,17 @@ static void emit_rm(Asm *a, int opsz, const uint8_t *opc, int nopc, int regf, bo
   if (need) bput(b, 0x40 | rex);
   { int i; for (i = 0; i < nopc; i++) bput(b, opc[i]); }
   if (rm->kind == O_REG) { bput(b, 0xc0 | ((regf & 7) << 3) | (rm->reg & 7)); return; }
-  if (rm->rip) { bput(b, ((regf & 7) << 3) | 5); bint(b, rm->disp, 4); return; }
-  if (rm->base < 0 && rm->index < 0) { bput(b, ((regf & 7) << 3) | 4); bput(b, 0x25); bint(b, rm->disp, 4); return; }
-  mod = rm->disp == 0 && (rm->base & 7) != 5 ? 0 : fits8(rm->disp) ? 1 : 2;
+  if (rm->rip) {
+    bput(b, ((regf & 7) << 3) | 5);
+    if (rm->sym) {
+      int kind = rm->mod == M_GOTPCREL ? RK_GOTPC32 : rm->mod == M_TLSGD ? RK_TLS_GD : rm->mod == M_TLSLD ? RK_TLS_LD : rm->mod == M_GOTTPOFF ? RK_TLS_IE : RK_PC32;
+      add_rel(a, b->n, rm->sym, kind, rm->disp, true);
+      bint(b, 0, 4);
+    } else bint(b, rm->disp, 4);
+    return;
+  }
+  if (rm->base < 0 && rm->index < 0) { bput(b, ((regf & 7) << 3) | 4); bput(b, 0x25); disp32(a, rm); return; }
+  mod = !rm->sym && rm->disp == 0 && (rm->base & 7) != 5 ? 0 : !rm->sym && fits8(rm->disp) ? 1 : 2;
   if (rm->base < 0) mod = 0;
   rmv = (rm->index >= 0 || (rm->base >= 0 && (rm->base & 7) == 4)) ? 4 : (rm->base & 7);
   bput(b, (mod << 6) | ((regf & 7) << 3) | rmv);
@@ -260,12 +364,22 @@ static void emit_rm(Asm *a, int opsz, const uint8_t *opc, int nopc, int regf, bo
     int bs = rm->base >= 0 ? (rm->base & 7) : 5;
     bput(b, (sc << 6) | (idx << 3) | bs);
   }
-  if (rm->base < 0) bint(b, rm->disp, 4);
+  if (rm->base < 0) disp32(a, rm);
+  else if (rm->sym) disp32(a, rm);
   else if (mod == 1) bint(b, rm->disp, 1);
   else if (mod == 2) bint(b, rm->disp, 4);
 }
 
-static void emit_imm(Asm *a, int64_t v, int size) { bint(&a->code, v, size); }
+static void emit_imm(Asm *a, int64_t v, int size) {
+  if (a->imm_sym && !a->imm_used) {
+    a->imm_used = true;
+    add_rel(a, a->cb->n, a->imm_sym, size == 8 ? RK_ABS64 : size == 4 ? (a->imm_mod == M_NONE ? RK_ABS32S : RK_ABS32S) : RK_ABS32, a->imm_add, false);
+    if (size != 4 && size != 8) fail(a, "symbolic immediate needs a 32-bit operand", NULL);
+    bint(a->cb, 0, size);
+    return;
+  }
+  bint(a->cb, v, size);
+}
 
 static const char *CC[] = {"o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"};
 static int cc_of(const char *s) {
@@ -291,10 +405,10 @@ static const Simple SIMPLE[] = {
   {"fwait",1,{0x9b}},{"emms",2,{0x0f,0x77}},{"vzeroupper",3,{0xc5,0xf8,0x77}},{"clts",2,{0x0f,0x06}},{"lfence_",0,{0}},
   {NULL,0,{0}}};
 
-static void add_fix(Asm *a, size_t pos, const char *name, int dir) {
+static void add_fix(Asm *a, size_t pos, const char *name, int dir, int64_t add) {
   Fix f;
   if (a->nf == a->capf) { a->capf = a->capf ? a->capf * 2 : 16; a->fixes = realloc(a->fixes, (size_t)a->capf * sizeof f); }
-  f.pos = pos; f.name = strdup(name); f.dir = dir;
+  f.sec = a->cur; f.pos = pos; f.name = strdup(name); f.dir = dir; f.add = add;
   a->fixes[a->nf++] = f;
 }
 
@@ -337,7 +451,7 @@ static bool known_base(const char *m) {
 
 static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx)
 {
-  Buf *b = &a->code;
+  Buf *b = a->cb;
   int sfx = 0, sz;
   char base[32];
   size_t ml = strlen(mn);
@@ -367,7 +481,7 @@ static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx)
   }
   /* condition-code families */
   if (mn[0] == 'j' && strcmp(mn, "jmp") && (k = cc_of(mn + 1)) >= 0 && n == 1 && ops[0].kind == O_LABEL) {
-    bput(b, 0x0f); bput(b, 0x80 + k); add_fix(a, b->n, ops[0].label, ops[0].ldir); bint(b, 0, 4); return;
+    bput(b, 0x0f); bput(b, 0x80 + k); add_fix(a, b->n, ops[0].label, ops[0].ldir, ops[0].disp); bint(b, 0, 4); return;
   }
   if (!strncmp(mn, "set", 3) && (k = cc_of(mn + 3)) >= 0 && n == 1) {
     opc[0] = 0x0f; opc[1] = (uint8_t)(0x90 + k);
@@ -589,7 +703,7 @@ static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx)
   if (!strcmp(base, "call") || !strcmp(base, "jmp")) {
     bool call = base[0] == 'c';
     if (n != 1) { fail(a, "bad operands for '%s'", mn); return; }
-    if (ops[0].kind == O_LABEL && !ops[0].star) { if (pfx) bput(b, pfx); bput(b, call ? 0xe8 : 0xe9); add_fix(a, b->n, ops[0].label, ops[0].ldir); bint(b, 0, 4); return; }
+    if (ops[0].kind == O_LABEL && !ops[0].star) { if (pfx) bput(b, pfx); bput(b, call ? 0xe8 : 0xe9); add_fix(a, b->n, ops[0].label, ops[0].ldir, ops[0].disp); bint(b, 0, 4); return; }
     if (ops[0].kind == O_REG || ops[0].kind == O_MEM) {
       Opd t = ops[0];
       opc[0] = 0xff;
@@ -613,52 +727,299 @@ static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx)
   (void)n;
 }
 
+
 static void add_label(Asm *a, const char *name) {
   Label l;
   if (a->nl == a->capl) { a->capl = a->capl ? a->capl * 2 : 16; a->labels = realloc(a->labels, (size_t)a->capl * sizeof l); }
-  l.name = strdup(name); l.off = a->code.n;
+  l.name = strdup(name); l.sec = a->cur; l.off = a->cb->n;
   a->labels[a->nl++] = l;
 }
 
+/* ---------------------------------------------------------------- sections */
+static int sec_index(Asm *a, const char *name, int kind, unsigned flags) {
+  int i;
+  for (i = 0; i < a->nsecs; i++) if (!strcmp(a->secs[i].name, name)) return i;
+  if (a->nsecs == a->capsecs) { a->capsecs = a->capsecs ? a->capsecs * 2 : 8; a->secs = realloc(a->secs, (size_t)a->capsecs * sizeof(Sec)); }
+  memset(&a->secs[a->nsecs], 0, sizeof(Sec));
+  a->secs[a->nsecs].name = strdup(name);
+  a->secs[a->nsecs].kind = kind;
+  a->secs[a->nsecs].flags = flags;
+  a->secs[a->nsecs].align = 1;
+  return a->nsecs++;
+}
+static void use_sec(Asm *a, int idx) { a->prev = a->cur; a->cur = idx; a->cb = &a->secs[idx].buf; }
+static void switch_named(Asm *a, const char *name, const char *fl, const char *type) {
+  int kind = 8;
+  unsigned flags = 9;
+  if (!strcmp(name, ".text")) { kind = 0; flags = 13; }
+  else if (!strcmp(name, ".data")) { kind = 2; flags = 11; }
+  else if (!strcmp(name, ".bss")) { kind = 3; flags = 11; }
+  else if (!strcmp(name, ".rodata")) { kind = 1; flags = 9; }
+  else if (!strcmp(name, ".tdata")) { kind = 4; flags = 11; }
+  else if (!strcmp(name, ".tbss")) { kind = 5; flags = 11; }
+  else if (!strcmp(name, ".note.GNU-stack")) { kind = 7; flags = 0; }
+  else {
+    if (fl) {
+      const char *p;
+      flags = 0;
+      for (p = fl; *p; p++) { if (*p == 'a') flags |= 8; if (*p == 'w') flags |= 2; if (*p == 'x') flags |= 4; }
+      flags |= 1;
+    }
+    if (type && !strcmp(type, "nobits")) kind = 3;
+  }
+  use_sec(a, sec_index(a, name, kind, flags));
+}
+
+/* ------------------------------------------------------------ expressions */
+typedef struct { char *sym, *minus; int64_t add; } SExp;
+
+static bool parse_sexp(Asm *a, const char *s, SExp *x) {
+  const char *p = s;
+  int sign = 1;
+  memset(x, 0, sizeof *x);
+  for (;;) {
+    char term[256];
+    int depth = 0;
+    size_t n = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '-') { sign = -sign; p++; continue; }
+    if (*p == '+') { p++; continue; }
+    while (*p && !((*p == '+' || *p == '-') && !depth && n > 0 && !(term[n - 1] == '<' || term[n - 1] == '>' || term[n - 1] == '*' || term[n - 1] == '/' || term[n - 1] == '&' || term[n - 1] == '|' || term[n - 1] == '^' || term[n - 1] == '(' || term[n - 1] == 'e' && 0)) && n < sizeof term - 1) {
+      if (*p == '(') depth++; else if (*p == ')') depth--;
+      term[n++] = *p++;
+    }
+    term[n] = 0;
+    {
+      char *t = trim(term);
+      if (!*t) { fail(a, "bad expression '%s'", s); return false; }
+      if (is_sym_start((unsigned char)*t)) {
+        int64_t cv;
+        if (find_const(a, t, &cv)) x->add += sign * cv;
+        else if (sign > 0 && !x->sym) x->sym = strdup(t);
+        else if (sign < 0 && !x->minus) x->minus = strdup(t);
+        else if (sign > 0 && x->minus && !x->sym) { x->sym = strdup(t); }
+        else { fail(a, "unsupported symbol expression '%s'", s); return false; }
+      } else {
+        Ex e;
+        e.p = t; e.bad = false;
+        { int64_t v = ex_or(&e); ex_ws(&e); if (e.bad || *e.p) { fail(a, "bad expression '%s'", s); return false; } x->add += sign * v; }
+      }
+    }
+    if (!*p) break;
+    sign = *p == '-' ? -1 : 1;
+    p++;
+  }
+  return true;
+}
+
+static void emit_data(Asm *a, int size, const SExp *x) {
+  if (!x->sym && !x->minus) { bint(a->cb, x->add, size); return; }
+  {
+    DFix d;
+    if (a->ndf == a->capdf) { a->capdf = a->capdf ? a->capdf * 2 : 16; a->dfix = realloc(a->dfix, (size_t)a->capdf * sizeof d); }
+    d.sec = a->cur; d.pos = a->cb->n; d.size = size; d.sym = x->sym; d.minus = x->minus; d.add = x->add;
+    a->dfix[a->ndf++] = d;
+  }
+  bint(a->cb, 0, size);
+}
+
+static void pad_to(Asm *a, size_t al, int fill) {
+  while (a->cb->n % al) bput(a->cb, fill);
+  if (al > a->secs[a->cur].align) a->secs[a->cur].align = (unsigned)al;
+}
+
+static int sym_attr_bind(Asm *a, const char *name, int bind) { Sym *s = sym_get(a, name, true); if (bind > s->bind || bind == 0) s->bind = bind; return 0; }
+
+static void split_args(char *args, char **out, int max, int *n) {
+  char *p = args;
+  *n = 0;
+  while (*p && *n < max) {
+    char *st = p;
+    int depth = 0; bool q = false;
+    for (; *p; p++) { if (*p == '"') q = !q; if (!q) { if (*p == '(') depth++; else if (*p == ')') depth--; else if (*p == ',' && !depth) break; } }
+    if (*p) *p++ = 0;
+    out[(*n)++] = trim(st);
+  }
+}
+
+static int ifdepth_skip(Asm *a);
+
 static void directive(Asm *a, char *d, char *args) {
-  Buf *b = &a->code;
+  Buf *b;
+  char *av[16];
+  int nav;
   args = trim(args);
-  if (!strcmp(d, ".text") || !strcmp(d, ".data") || !strcmp(d, ".globl") || !strcmp(d, ".global") || !strcmp(d, ".type") || !strcmp(d, ".size") ||
-      !strcmp(d, ".section") || !strcmp(d, ".file") || !strcmp(d, ".att_syntax") || !strcmp(d, ".code64") || !strcmp(d, ".ident") || !strcmp(d, ".cfi_startproc") || !strcmp(d, ".cfi_endproc") || !strcmp(d, ".local")) return;
-  if (!strcmp(d, ".byte") || !strcmp(d, ".word") || !strcmp(d, ".short") || !strcmp(d, ".value") || !strcmp(d, ".long") || !strcmp(d, ".int") || !strcmp(d, ".quad")) {
-    int w = !strcmp(d, ".byte") ? 1 : (!strcmp(d, ".word") || !strcmp(d, ".short") || !strcmp(d, ".value")) ? 2 : (!strcmp(d, ".long") || !strcmp(d, ".int")) ? 4 : 8;
-    char *p = args;
-    while (*p) {
-      char *c = p, *e;
-      int depth = 0;
-      Ex ex;
-      for (e = p; *e && !(*e == ',' && !depth); e++) { if (*e == '(') depth++; else if (*e == ')') depth--; }
-      { char save = *e; *e = 0; ex.p = trim(c); ex.bad = false; { int64_t v = ex_or(&ex); if (ex.bad) fail(a, "bad data expression '%s'", c); bint(b, v, w); } *e = save; }
-      p = *e ? e + 1 : e;
+  if (!strncmp(d, ".cfi_", 5) || !strcmp(d, ".file") || !strcmp(d, ".att_syntax") || !strcmp(d, ".code64") || !strcmp(d, ".ident") || !strcmp(d, ".loc") ||
+      !strcmp(d, ".addrsig") || !strcmp(d, ".addrsig_sym") || !strcmp(d, ".arch") || !strcmp(d, ".machine") || !strcmp(d, ".option") || !strcmp(d, ".subsections_via_symbols")) return;
+  if (!strcmp(d, ".intel_syntax")) { fail(a, "Intel syntax is not supported (use AT&T syntax)", NULL); return; }
+  split_args(args, av, 16, &nav);
+  if (!strcmp(d, ".text") || !strcmp(d, ".data") || !strcmp(d, ".bss") || !strcmp(d, ".rodata")) { switch_named(a, d, NULL, NULL); return; }
+  if (!strcmp(d, ".section") || !strcmp(d, ".pushsection")) {
+    const char *fl = NULL, *type = NULL;
+    char *nm = nav > 0 ? av[0] : NULL;
+    if (!nm) { fail(a, ".section needs a name", NULL); return; }
+    if (nav > 1 && av[1][0] == '"') { av[1]++; { char *e = strchr(av[1], '"'); if (e) *e = 0; } fl = av[1]; }
+    if (nav > 2 && (av[2][0] == '@' || av[2][0] == '%')) type = av[2] + 1;
+    if (nm[0] == '"') { nm++; { char *e = strchr(nm, '"'); if (e) *e = 0; } }
+    if (!strcmp(d, ".pushsection") && a->nstack < 16) a->stack[a->nstack++] = a->cur;
+    switch_named(a, nm, fl, type);
+    if (!strcmp(d, ".pushsection")) a->prev = a->stack[a->nstack - 1];
+    return;
+  }
+  if (!strcmp(d, ".popsection")) { if (a->nstack > 0) use_sec(a, a->stack[--a->nstack]); return; }
+  if (!strcmp(d, ".previous")) { use_sec(a, a->prev); return; }
+  b = a->cb;
+  if (!strcmp(d, ".globl") || !strcmp(d, ".global")) { int i; for (i = 0; i < nav; i++) sym_attr_bind(a, av[i], 1); return; }
+  if (!strcmp(d, ".weak")) { int i; for (i = 0; i < nav; i++) sym_attr_bind(a, av[i], 2); return; }
+  if (!strcmp(d, ".local")) { int i; for (i = 0; i < nav; i++) sym_get(a, av[i], true); return; }
+  if (!strcmp(d, ".hidden") || !strcmp(d, ".protected") || !strcmp(d, ".internal")) {
+    int i;
+    for (i = 0; i < nav; i++) sym_get(a, av[i], true)->vis = d[1] == 'h' || d[1] == 'i' ? 1 : 2;
+    return;
+  }
+  if (!strcmp(d, ".type")) {
+    if (nav >= 2) {
+      const char *t = av[1] + (av[1][0] == '@' || av[1][0] == '%' ? 1 : 0);
+      sym_get(a, av[0], true)->type = !strcmp(t, "function") || !strcmp(t, "gnu_indirect_function") ? 1 : !strcmp(t, "object") ? 2 : !strcmp(t, "tls_object") ? 3 : 0;
     }
     return;
   }
-  if (!strcmp(d, ".zero") || !strcmp(d, ".skip") || !strcmp(d, ".space")) { Ex ex; int64_t n, i; ex.p = args; ex.bad = false; n = ex_or(&ex); for (i = 0; i < n; i++) bput(b, 0); return; }
+  if (!strcmp(d, ".size")) {
+    if (nav >= 2) {
+      Sym *s = sym_get(a, av[0], true);
+      char *e = av[1];
+      if (e[0] == '.' && (e[1] == '-' || e[1] == ' ')) {
+        int i;
+        for (i = a->nl - 1; i >= 0; i--) if (!strcmp(a->labels[i].name, av[0])) { s->size = a->cb->n - a->labels[i].off; break; }
+      } else { Ex x; x.p = e; x.bad = false; s->size = (uint64_t)ex_or(&x); }
+    }
+    return;
+  }
+  if (!strcmp(d, ".set") || !strcmp(d, ".equ") || !strcmp(d, ".equiv")) {
+    if (nav >= 2) {
+      Ex x; Cst c;
+      x.p = av[1]; x.bad = false;
+      c.v = ex_or(&x);
+      if (x.bad) { fail(a, "only constant .set expressions are supported ('%s')", av[1]); return; }
+      c.name = strdup(av[0]);
+      if (a->ncs == a->capcs) { a->capcs = a->capcs ? a->capcs * 2 : 16; a->consts = realloc(a->consts, (size_t)a->capcs * sizeof c); }
+      a->consts[a->ncs++] = c;
+    }
+    return;
+  }
+  if (!strcmp(d, ".comm") || !strcmp(d, ".lcomm") || !strcmp(d, ".tcomm")) {
+    if (nav >= 2) {
+      Ex x; int64_t sz, al = 1;
+      int save_cur = a->cur, bssi;
+      x.p = av[1]; x.bad = false; sz = ex_or(&x);
+      if (nav >= 3) { x.p = av[2]; al = ex_or(&x); }
+      bssi = sec_index(a, ".bss", 3, 11);
+      use_sec(a, bssi);
+      pad_to(a, (size_t)(al > 0 ? al : 1), 0);
+      add_label(a, av[0]);
+      { Sym *s = sym_get(a, av[0], true); s->size = (uint64_t)sz; s->type = 2; if (d[1] == 'c') s->bind = 2; }
+      { int64_t i; for (i = 0; i < sz; i++) bput(a->cb, 0); }
+      use_sec(a, save_cur);
+    }
+    return;
+  }
+  if (!strcmp(d, ".byte") || !strcmp(d, ".word") || !strcmp(d, ".short") || !strcmp(d, ".value") || !strcmp(d, ".2byte") || !strcmp(d, ".hword") ||
+      !strcmp(d, ".long") || !strcmp(d, ".int") || !strcmp(d, ".4byte") || !strcmp(d, ".quad") || !strcmp(d, ".8byte")) {
+    int w = !strcmp(d, ".byte") ? 1 : (!strcmp(d, ".word") || !strcmp(d, ".short") || !strcmp(d, ".value") || !strcmp(d, ".2byte") || !strcmp(d, ".hword")) ? 2 :
+            (!strcmp(d, ".long") || !strcmp(d, ".int") || !strcmp(d, ".4byte")) ? 4 : 8;
+    int i;
+    for (i = 0; i < nav; i++) {
+      SExp x;
+      if (!av[i][0]) continue;
+      if (!parse_sexp(a, av[i], &x)) return;
+      if ((x.sym || x.minus) && w < 4) { fail(a, "symbolic value needs a 4 or 8 byte directive", NULL); return; }
+      emit_data(a, w, &x);
+    }
+    return;
+  }
+  if (!strcmp(d, ".zero") || !strcmp(d, ".skip") || !strcmp(d, ".space")) {
+    Ex ex; int64_t n, i, fill = 0;
+    ex.p = nav > 0 ? av[0] : "0"; ex.bad = false; n = ex_or(&ex);
+    if (nav > 1) { ex.p = av[1]; fill = ex_or(&ex); }
+    for (i = 0; i < n; i++) bput(b, (int)fill);
+    return;
+  }
+  if (!strcmp(d, ".fill")) {
+    Ex ex; int64_t rep, sz = 1, val = 0, i;
+    ex.p = av[0]; ex.bad = false; rep = ex_or(&ex);
+    if (nav > 1) { ex.p = av[1]; sz = ex_or(&ex); }
+    if (nav > 2) { ex.p = av[2]; val = ex_or(&ex); }
+    for (i = 0; i < rep; i++) bint(b, val, (int)(sz > 8 ? 8 : sz));
+    return;
+  }
   if (!strcmp(d, ".ascii") || !strcmp(d, ".asciz") || !strcmp(d, ".string")) {
     char *p = strchr(args, '"');
-    if (!p) { fail(a, "bad string directive", NULL); return; }
-    for (p++; *p && *p != '"'; p++) {
-      int c = (unsigned char)*p;
-      if (c == '\\' && p[1]) { p++; c = *p == 'n' ? '\n' : *p == 't' ? '\t' : *p == 'r' ? '\r' : *p == '0' ? 0 : (unsigned char)*p; }
-      bput(b, c);
+    while (p) {
+      for (p++; *p && *p != '"'; p++) {
+        int c = (unsigned char)*p;
+        if (c == '\\' && p[1]) {
+          p++;
+          switch (*p) {
+            case 'n': c = '\n'; break; case 't': c = '\t'; break; case 'r': c = '\r'; break; case 'b': c = 8; break; case 'f': c = 12; break;
+            case 'v': c = 11; break; case 'a': c = 7; break; case '"': c = '"'; break; case '\\': c = '\\'; break;
+            case 'x': { int v = 0, k = 0; while (k < 2 && isxdigit((unsigned char)p[1])) { v = v * 16 + (isdigit((unsigned char)p[1]) ? p[1] - '0' : (tolower((unsigned char)p[1]) - 'a' + 10)); p++; k++; } c = v; break; }
+            default:
+              if (*p >= '0' && *p <= '7') { int v = *p - '0', k = 1; while (k < 3 && p[1] >= '0' && p[1] <= '7') { v = v * 8 + (p[1] - '0'); p++; k++; } c = v; }
+              else c = (unsigned char)*p;
+          }
+        }
+        bput(b, c);
+      }
+      if (strcmp(d, ".ascii")) bput(b, 0);
+      if (*p) p++;
+      p = strchr(p, '"');
     }
-    if (strcmp(d, ".ascii")) bput(b, 0);
     return;
   }
   if (!strcmp(d, ".align") || !strcmp(d, ".balign") || !strcmp(d, ".p2align")) {
     Ex ex; int64_t n, al;
-    ex.p = args; ex.bad = false; n = ex_or(&ex);
+    ex.p = nav > 0 ? av[0] : "0"; ex.bad = false; n = ex_or(&ex);
     al = !strcmp(d, ".p2align") ? (1LL << n) : n;
-    if (al <= 0 || al > 4096) { fail(a, "bad alignment", NULL); return; }
-    while (b->n % (size_t)al) bput(b, 0x90);
+    if (al <= 0 || al > 65536 || (al & (al - 1))) { fail(a, "bad alignment", NULL); return; }
+    { int fill = a->secs[a->cur].kind == 0 || (a->secs[a->cur].flags & 4) ? 0x90 : 0; if (nav > 1 && av[1][0]) { ex.p = av[1]; fill = (int)ex_or(&ex); } pad_to(a, (size_t)al, fill); }
     return;
   }
   fail(a, "unsupported directive '%s'", d);
+}
+
+/* ------------------------------------------------------------------ lines */
+static bool is_branch_name(const char *mn) {
+  int k;
+  if (!strcmp(mn, "jmp") || !strcmp(mn, "call") || !strcmp(mn, "jmpq") || !strcmp(mn, "callq")) return true;
+  return mn[0] == 'j' && (k = cc_of(mn + 1)) >= 0;
+}
+
+static void run_insn(Asm *a, char *mn, Opd *ops, int n, int pfx) {
+  size_t start = a->cb->n, end;
+  int rel0 = a->nrels, i;
+  /* a symbolic immediate */
+  a->imm_sym = NULL; a->imm_used = false;
+  for (i = 0; i < n; i++) if (ops[i].kind == O_IMM && ops[i].sym) { a->imm_sym = ops[i].sym; a->imm_mod = ops[i].mod; a->imm_add = ops[i].disp; }
+  /* bare symbols outside branches are absolute memory operands */
+  if (!is_branch_name(mn)) for (i = 0; i < n; i++) if (ops[i].kind == O_LABEL && ops[i].sym) { ops[i].kind = O_MEM; }
+  if (!strcmp(mn, "jmpq")) mn = "jmp";
+  if (!strcmp(mn, "callq")) mn = "call";
+  do_insn(a, mn, ops, n, pfx);
+  end = a->cb->n;
+  for (i = rel0; i < a->nrels; i++) {
+    Rel *r = &a->rels[i];
+    if (r->pcrel) r->addend -= (int64_t)(end - r->pos);
+  }
+  /* 32-bit symbolic immediates: R_X86_64_32S for 64-bit operations and push, R_X86_64_32 otherwise */
+  if (a->imm_sym && a->imm_used) {
+    size_t p = start;
+    bool w = false;
+    while (p < end && (a->cb->d[p] == 0x66 || a->cb->d[p] == 0x67 || a->cb->d[p] == 0xf0 || a->cb->d[p] == 0xf2 || a->cb->d[p] == 0xf3 || a->cb->d[p] == 0x64 || a->cb->d[p] == 0x65)) p++;
+    if (p < end && (a->cb->d[p] & 0xf0) == 0x40) { w = (a->cb->d[p] & 8) != 0; p++; }
+    if (p < end && a->cb->d[p] == 0x68) w = true;
+    for (i = rel0; i < a->nrels; i++) if (a->rels[i].kind == RK_ABS32S && !a->rels[i].pcrel && !w) a->rels[i].kind = RK_ABS32;
+  }
+  a->imm_sym = NULL;
 }
 
 static void do_line(Asm *a, char *line) {
@@ -674,12 +1035,21 @@ static void do_line(Asm *a, char *line) {
     if (c > s && *c == ':') { *c = 0; add_label(a, s); s = c + 1; continue; }
     break;
   }
-  if (*s == '.') {
+  if (*s == '.' && !(isdigit((unsigned char)s[1]))) {
     char *sp = s;
     while (*sp && *sp != ' ' && *sp != '\t') sp++;
     if (*sp) *sp++ = 0;
     directive(a, s, sp);
     return;
+  }
+  /* "name = expr" */
+  {
+    char *eq = strchr(s, '=');
+    if (eq && eq > s) {
+      char *c = s;
+      while (isalnum((unsigned char)*c) || *c == '_' || *c == '.' || *c == '$') c++;
+      if (trim(c) == eq) { char nm[128]; snprintf(nm, sizeof nm, "%.*s", (int)(c - s), s); { char buf[512]; snprintf(buf, sizeof buf, "%s,%s", nm, eq + 1); directive(a, ".set", buf); } return; }
+    }
   }
   /* prefixes */
   for (;;) {
@@ -705,7 +1075,6 @@ static void do_line(Asm *a, char *line) {
     p = trim(sp);
     memset(ops, 0, sizeof ops);
     if (*p) {
-      /* split operands on commas outside parentheses */
       int depth = 0;
       char *st = p, *e;
       for (e = p;; e++) {
@@ -722,46 +1091,241 @@ static void do_line(Asm *a, char *line) {
         }
       }
     }
-    /* resolve numeric label references */
-    do_insn(a, mn, ops, n, pfx);
+    run_insn(a, mn, ops, n, pfx);
   }
+}
+
+/* conditional assembly and .rept */
+typedef struct { bool taking, taken, parent_skip; } Cond;
+static Cond conds[32];
+static int ncond;
+static bool skipping(void) { return ncond && !conds[ncond - 1].taking; }
+
+static void process_text(Asm *a, const char *text);
+
+static void process_line(Asm *a, char *line, const char **rest_lines_unused) {
+  char *c = trim(line);
+  (void)rest_lines_unused;
+  if (!strncmp(c, ".if", 3) || !strcmp(c, ".else") || !strncmp(c, ".elseif", 7) || !strcmp(c, ".endif")) {
+    if (!strncmp(c, ".ifdef", 6) || !strncmp(c, ".ifndef", 7) || (!strncmp(c, ".if", 3) && (c[3] == ' ' || c[3] == '\t'))) {
+      bool v = false;
+      bool par = skipping();
+      if (!par) {
+        if (c[3] == 'd') { int64_t cv; char *nm = trim(c + 6); v = find_const(a, nm, &cv) || sym_get(a, nm, false) != NULL; }
+        else if (c[3] == 'n') { int64_t cv; char *nm = trim(c + 7); v = !(find_const(a, nm, &cv) || sym_get(a, nm, false) != NULL); }
+        else { Ex e; e.p = trim(c + 3); e.bad = false; v = ex_or(&e) != 0; }
+      }
+      if (ncond < 32) { conds[ncond].parent_skip = par; conds[ncond].taking = !par && v; conds[ncond].taken = !par && v; ncond++; }
+      return;
+    }
+    if (!strcmp(c, ".else")) { if (ncond) { conds[ncond - 1].taking = !conds[ncond - 1].parent_skip && !conds[ncond - 1].taken; conds[ncond - 1].taken = true; } return; }
+    if (!strcmp(c, ".endif")) { if (ncond) ncond--; return; }
+  }
+  if (skipping()) return;
+  do_line(a, c);
+}
+
+static void process_text(Asm *a, const char *text) {
+  char *copy = strdup(text), *line, *save = NULL;
+  for (line = copy; line && !a->failed; line = save) {
+    char *nl = strchr(line, '\n');
+    char *c, *out;
+    if (nl) { *nl = 0; save = nl + 1; } else save = NULL;
+    /* .rept N ... .endr */
+    if (!strncmp(trim(line), ".rept", 5) && (isspace((unsigned char)trim(line)[5]))) {
+      Ex e; int64_t cnt, i;
+      size_t cap = 256, n = 0;
+      char *body = malloc(cap);
+      int depth = 1;
+      e.p = trim(trim(line) + 5); e.bad = false; cnt = ex_or(&e);
+      body[0] = 0;
+      while (save && depth) {
+        char *l2 = save, *nl2 = strchr(save, '\n');
+        char *t;
+        if (nl2) { *nl2 = 0; save = nl2 + 1; } else save = NULL;
+        t = trim(l2);
+        if (!strncmp(t, ".rept", 5)) depth++;
+        else if (!strcmp(t, ".endr")) { if (--depth == 0) break; }
+        { size_t l = strlen(l2); if (n + l + 2 > cap) { cap = (n + l + 2) * 2; body = realloc(body, cap); } memcpy(body + n, l2, l); n += l; body[n++] = '\n'; body[n] = 0; }
+      }
+      if (!skipping()) for (i = 0; i < cnt && !a->failed; i++) process_text(a, body);
+      free(body);
+      continue;
+    }
+    /* strip comments and split at ';' outside of strings */
+    out = line;
+    for (c = line;; ) {
+      bool q = false;
+      char *seg = c, *e;
+      for (e = c; *e; e++) {
+        if (*e == '"' && (e == c || e[-1] != '\\')) q = !q;
+        if (!q && *e == '#') { *e = 0; break; }
+        if (!q && *e == ';') { *e = 0; process_line(a, seg, NULL); if (a->failed) break; seg = e + 1; c = seg; }
+      }
+      if (a->failed) break;
+      process_line(a, seg, NULL);
+      break;
+    }
+    (void)out;
+  }
+  free(copy);
+}
+
+/* ------------------------------------------------------------- resolution */
+static int find_label(Asm *a, const char *name, int dir, int sec, size_t pos) {
+  int j;
+  if (dir == 0) { for (j = 0; j < a->nl; j++) if (!strcmp(a->labels[j].name, name)) return j; return -1; }
+  if (dir > 0) { for (j = 0; j < a->nl; j++) if (a->labels[j].sec == sec && !strcmp(a->labels[j].name, name) && a->labels[j].off >= pos) return j; return -1; }
+  for (j = a->nl - 1; j >= 0; j--) if (a->labels[j].sec == sec && !strcmp(a->labels[j].name, name) && a->labels[j].off <= pos) return j;
+  return -1;
+}
+
+static bool is_local_name(const char *n) { return n[0] == '.' && n[1] == 'L'; }
+
+/* symbol table output */
+static int xsym_for(Asm *a, XObj *o, const char *name, int *capsyms, int *secsym) {
+  int i;
+  for (i = 0; i < o->nsyms; i++) if (!strcmp(o->syms[i].name, name)) return i;
+  (void)a; (void)capsyms; (void)secsym;
+  return -1;
+}
+
+static int xsym_add(XObj *o, int *cap, const char *name, int sec, uint64_t value, uint64_t size, int bind, int type, int vis) {
+  XSym s;
+  if (o->nsyms == *cap) { *cap = *cap ? *cap * 2 : 64; o->syms = realloc(o->syms, (size_t)*cap * sizeof s); }
+  s.name = strdup(name); s.sec = sec; s.value = value; s.size = size; s.bind = bind; s.type = type; s.vis = vis;
+  o->syms[o->nsyms] = s;
+  return o->nsyms++;
+}
+
+static bool finish(Asm *a, XObj *o) {
+  int i, capsyms = 0, capr = 0;
+  int *secsym = calloc((size_t)a->nsecs + 1, sizeof(int));
+  for (i = 0; i < a->nsecs; i++) secsym[i] = -1;
+  memset(o, 0, sizeof *o);
+  /* sections */
+  o->nsecs = a->nsecs;
+  o->secs = calloc((size_t)a->nsecs + 1, sizeof(XSec));
+  for (i = 0; i < a->nsecs; i++) {
+    XSec *x = &o->secs[i];
+    Sec *s = &a->secs[i];
+    x->name = s->name; x->kind = s->kind; x->flags = s->flags; x->align = s->align;
+    if (s->kind == 3 || s->kind == 5) { x->bss = s->buf.n; x->data = NULL; x->len = 0; }
+    else { x->data = s->buf.d; x->len = s->buf.n; }
+  }
+  /* defined symbols (named labels) first, locals included, except .L temporaries */
+  for (i = 0; i < a->nl; i++) {
+    Label *l = &a->labels[i];
+    Sym *s;
+    if (isdigit((unsigned char)l->name[0]) || is_local_name(l->name)) continue;
+    if (xsym_for(a, o, l->name, &capsyms, secsym) >= 0) { a->failed = true; snprintf(a->err, sizeof a->err, "symbol '%s' is defined twice", l->name); return false; }
+    s = sym_get(a, l->name, true);
+    { int ty = s->type; if (!ty && l->sec >= 0 && (a->secs[l->sec].kind == 4 || a->secs[l->sec].kind == 5)) ty = 3;
+      xsym_add(o, &capsyms, l->name, l->sec, l->off, s->size, s->bind, ty, s->vis); }
+  }
+  /* section helper */
+  #define SECSYM(sec) (secsym[sec] >= 0 ? secsym[sec] : (secsym[sec] = xsym_add(o, &capsyms, a->secs[sec].name, sec, 0, 0, 0, 4, 0)))
+  /* branches to labels */
+  for (i = 0; i < a->nf; i++) {
+    Fix *f = &a->fixes[i];
+    int j = find_label(a, f->name, f->dir, f->sec, f->pos);
+    bool local_ok = false;
+    if (j >= 0 && a->labels[j].sec == f->sec) {
+      Sym *s = sym_get(a, a->labels[j].name, false);
+      local_ok = !a->obj || is_local_name(f->name) || isdigit((unsigned char)f->name[0]) || !s || s->bind == 0;
+      if (local_ok) {
+        int32_t rel = (int32_t)((long)a->labels[j].off + (long)f->add - (long)(f->pos + 4));
+        memcpy(a->secs[f->sec].buf.d + f->pos, &rel, 4);
+        continue;
+      }
+    }
+    if (!a->obj) { fail(a, "undefined label '%s' (symbol references are not supported)", f->name); return false; }
+    if (f->dir != 0) { fail(a, "undefined numeric label '%s'", f->name); return false; }
+    {
+      Rel r;
+      r.sec = f->sec; r.pos = f->pos; r.sym = f->name; r.kind = RK_CALL; r.addend = f->add - 4; r.pcrel = false;
+      if (a->nrels == a->caprels) { a->caprels = a->caprels ? a->caprels * 2 : 32; a->rels = realloc(a->rels, (size_t)a->caprels * sizeof r); }
+      a->rels[a->nrels++] = r;
+    }
+  }
+  /* data expressions */
+  for (i = 0; i < a->ndf; i++) {
+    DFix *d = &a->dfix[i];
+    uint8_t *dst = a->secs[d->sec].buf.d + d->pos;
+    if (d->minus) {
+      int ja = -2, jb;
+      int64_t va, vb;
+      if (d->sym) { if (!strcmp(d->sym, ".")) { va = (int64_t)d->pos; ja = d->sec; } else { int j = find_label(a, d->sym, 0, 0, 0); if (j >= 0) { va = (int64_t)a->labels[j].off; ja = a->labels[j].sec; } } }
+      if (!strcmp(d->minus, ".")) { vb = (int64_t)d->pos; jb = d->sec; }
+      else { int j = find_label(a, d->minus, 0, 0, 0); if (j >= 0) { vb = (int64_t)a->labels[j].off; jb = a->labels[j].sec; } else jb = -2; }
+      if (d->sym && ja >= 0 && jb == ja) { int64_t v = va - vb + d->add; memcpy(dst, &v, (size_t)d->size); continue; }
+      if (d->sym && a->obj && !strcmp(d->minus, ".") && d->size == 4) { Rel r; r.sec = d->sec; r.pos = d->pos; r.sym = d->sym; r.kind = RK_PC32; r.addend = d->add; r.pcrel = false; if (a->nrels == a->caprels) { a->caprels = a->caprels ? a->caprels * 2 : 32; a->rels = realloc(a->rels, (size_t)a->caprels * sizeof r); } a->rels[a->nrels++] = r; continue; }
+      fail(a, "unsupported symbol difference '%s'", d->minus); return false;
+    }
+    if (!a->obj) { fail(a, "symbol references are not supported in inline assembly ('%s')", d->sym); return false; }
+    { Rel r; r.sec = d->sec; r.pos = d->pos; r.sym = d->sym; r.kind = d->size == 8 ? RK_ABS64 : RK_ABS32; r.addend = d->add; r.pcrel = false;
+      if (d->size != 4 && d->size != 8) { fail(a, "bad relocation size", NULL); return false; }
+      if (a->nrels == a->caprels) { a->caprels = a->caprels ? a->caprels * 2 : 32; a->rels = realloc(a->rels, (size_t)a->caprels * sizeof r); }
+      a->rels[a->nrels++] = r; }
+  }
+  if (!a->obj) {
+    if (a->nrels) { fail(a, "symbol references are not supported in inline assembly ('%s')", a->rels[0].sym); return false; }
+    return true;
+  }
+  /* relocations */
+  o->rels = calloc((size_t)a->nrels + 1, sizeof(XRel));
+  (void)capr;
+  for (i = 0; i < a->nrels; i++) {
+    Rel *r = &a->rels[i];
+    XRel *x = &o->rels[o->nrels++];
+    int sym, j;
+    int64_t add = r->addend;
+    j = find_label(a, r->sym, 0, 0, 0);
+    if (j >= 0 && is_local_name(r->sym)) { sym = SECSYM(a->labels[j].sec); add += (int64_t)a->labels[j].off; }
+    else {
+      sym = xsym_for(a, o, r->sym, &capsyms, secsym);
+      if (sym < 0) {
+        Sym *s = sym_get(a, r->sym, false);
+        sym = xsym_add(o, &capsyms, r->sym, -1, 0, 0, s && s->bind == 2 ? 2 : 1, s ? s->type : 0, s ? s->vis : 0);
+      }
+    }
+    x->sec = r->sec; x->off = r->pos; x->kind = r->kind; x->sym = sym; x->addend = add;
+  }
+  /* symbols that were declared (.globl/.weak/.type) but never defined or referenced still need entries when global */
+  for (i = 0; i < a->nsyms; i++) {
+    Sym *s = &a->syms[i];
+    if (xsym_for(a, o, s->name, &capsyms, secsym) < 0 && s->bind) xsym_add(o, &capsyms, s->name, -1, 0, 0, s->bind, s->type, s->vis);
+  }
+  free(secsym);
+  return true;
+}
+
+static void init_asm(Asm *a, bool obj) {
+  memset(a, 0, sizeof *a);
+  a->obj = obj;
+  a->cur = sec_index(a, ".text", 0, 13);
+  a->prev = a->cur;
+  a->cb = &a->secs[a->cur].buf;
+  ncond = 0;
 }
 
 bool x86_assemble(const char *text, uint8_t **out, int *len, char *err, size_t errn) {
   Asm a;
-  char *copy = strdup(text), *line, *save = NULL;
-  int i, j;
-  memset(&a, 0, sizeof a);
-  for (line = copy; line; line = save) {
-    char *nl = strchr(line, '\n');
-    char *c;
-    if (nl) { *nl = 0; save = nl + 1; } else save = NULL;
-    /* comments and ';' separators */
-    c = strchr(line, '#'); if (c) *c = 0;
-    c = line;
-    for (;;) {
-      char *semi = strchr(c, ';');
-      if (semi) *semi = 0;
-      do_line(&a, c);
-      if (a.failed) goto done;
-      if (!semi) break;
-      c = semi + 1;
-    }
-  }
-  /* resolve label fixups */
-  for (i = 0; i < a.nf; i++) {
-    Fix *f = &a.fixes[i];
-    long target = -1;
-    if (f->dir == 0) { for (j = 0; j < a.nl; j++) if (!strcmp(a.labels[j].name, f->name)) target = (long)a.labels[j].off; }
-    else if (f->dir > 0) { for (j = 0; j < a.nl; j++) if (!strcmp(a.labels[j].name, f->name) && a.labels[j].off >= f->pos) { target = (long)a.labels[j].off; break; } }
-    else { for (j = a.nl - 1; j >= 0; j--) if (!strcmp(a.labels[j].name, f->name) && a.labels[j].off <= f->pos) { target = (long)a.labels[j].off; break; } }
-    if (target < 0) { fail(&a, "undefined label '%s' (symbol references are not supported)", f->name); goto done; }
-    { int32_t rel = (int32_t)(target - (long)(f->pos + 4)); memcpy(a.code.d + f->pos, &rel, 4); }
-  }
-done:
-  free(copy);
+  XObj o;
+  init_asm(&a, false);
+  process_text(&a, text);
+  if (!a.failed) finish(&a, &o);
   if (a.failed) { snprintf(err, errn, "%s", a.err); return false; }
-  *out = a.code.d ? a.code.d : malloc(1);
-  *len = (int)a.code.n;
+  *out = a.secs[0].buf.d ? a.secs[0].buf.d : malloc(1);
+  *len = (int)a.secs[0].buf.n;
+  return true;
+}
+
+bool x86_assemble_obj(const char *text, XObj *out, char *err, size_t errn) {
+  Asm a;
+  init_asm(&a, true);
+  process_text(&a, text);
+  if (!a.failed) finish(&a, out);
+  if (a.failed) { snprintf(err, errn, "%s", a.err); return false; }
   return true;
 }

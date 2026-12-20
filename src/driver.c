@@ -1,5 +1,6 @@
 /* main.c - the rcc driver:  rcc input.c -o output.exe */
 #include "rcc.h"
+#include "x86asm.h"
 #include "raicho.h"
 #include <ctype.h>
 #include <errno.h>
@@ -258,7 +259,74 @@ static const char *shell_quote(const char *a) {
   r[k] = 0;
   return r;
 }
-/* .s/.S files are assembled by the system toolchain */
+/* .s/.S files: assembled by the built-in x86_64 assembler; other targets fall back to the system toolchain */
+static char *read_text_file(const char *path) {
+  FILE *f = fopen(path, "rb");
+  char *buf;
+  long n;
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+  buf = xmalloc((size_t)n + 1);
+  if (fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); return NULL; }
+  buf[n] = 0;
+  fclose(f);
+  return buf;
+}
+/* returns 0 on success, 1 on error, -1 when the built-in assembler does not handle this target */
+static int assemble_builtin(const char *src, const char *objpath) {
+  char *text;
+  XObj xo;
+  char err[256];
+  rch_obj *o;
+  int i, *symmap;
+  FILE *of;
+  bool cpp = ends_with(src, ".S") || ends_with(src, ".sx");
+  if (tgt.arch != ARCH_X64) return -1;
+  if (cpp) {
+    char *mem = NULL;
+    size_t memlen = 0;
+    FILE *ms;
+    Tok *t;
+    if (units_compiled++) { pp_reset(); decl_reset(); gen_reset(); setup_macros(); nerrors = 0; }
+    pp_define("__ASSEMBLER__", "1");
+    lex_asm_mode = true;
+    t = preprocess_file(src);
+    lex_asm_mode = false;
+    if (!t || nerrors) { fprintf(stderr, "rcc: error: cannot preprocess '%s'\n", src); return 1; }
+    ms = open_memstream(&mem, &memlen);
+    pp_output_text(ms, t);
+    fclose(ms);
+    text = mem;
+  } else {
+    text = read_text_file(src);
+    if (!text) { fprintf(stderr, "rcc: error: cannot read '%s'\n", src); return 1; }
+  }
+  if (!x86_assemble_obj(text, &xo, err, sizeof err)) { fprintf(stderr, "rcc: error: %s: %s\n", src, err); return 1; }
+  o = rch_obj_create(0, tgt.os == OS_WINDOWS ? 1 : tgt.os == OS_MACOS ? 2 : 0);
+  for (i = 0; i < xo.nsecs; i++) {
+    int s = rch_obj_section(o, xo.secs[i].name, xo.secs[i].kind, xo.secs[i].flags, xo.secs[i].align);
+    rch_obj_section_data(o, s, xo.secs[i].data, xo.secs[i].len, xo.secs[i].bss);
+  }
+  symmap = xmalloc(sizeof(int) * ((size_t)xo.nsyms + 1));
+  /* locals first (ELF requires them before the globals) */
+  { int pass, k = 0;
+    for (pass = 0; pass < 2; pass++)
+      for (i = 0; i < xo.nsyms; i++)
+        if ((xo.syms[i].bind == 0) == (pass == 0)) {
+          symmap[i] = rch_obj_symbol(o, xo.syms[i].name, xo.syms[i].sec, xo.syms[i].value, xo.syms[i].size, xo.syms[i].bind, xo.syms[i].type, xo.syms[i].vis);
+          k++;
+        }
+    (void)k; }
+  for (i = 0; i < xo.nrels; i++) rch_obj_reloc(o, xo.rels[i].sec, xo.rels[i].off, xo.rels[i].kind, symmap[xo.rels[i].sym], xo.rels[i].addend);
+  of = fopen(objpath, "wb");
+  if (!of) { fprintf(stderr, "rcc: error: cannot write '%s'\n", objpath); return 1; }
+  rch_obj_write(o, write_cb, of);
+  fclose(of);
+  rch_obj_free(o);
+  return 0;
+}
+
+/* .s/.S files are assembled by the system toolchain (non-x86_64 targets) */
 static int assemble_file(const char *src, const char *obj, Vec *ipaths, Vec *defs) {
   const char *cands[] = {getenv("CC"), "cc", "gcc", "clang", NULL};
   int ci, k;
@@ -407,7 +475,9 @@ static int rcc_main_impl(int argc, char **argv) {
       const char *src = asm_inputs.d[ak];
       const char *obj = c_only ? ((asm_inputs.n == 1 && !inputs.n && out) ? out : replace_ext(base_name(src), ".o"))
                                : xfmt("%s.%d.asm.rcc.o", out ? out : "a.out", ak);
-      if (assemble_file(src, obj, &ipaths, &defs)) { fprintf(stderr, "rcc: error: assembling '%s' failed\n", src); return 1; }
+      { int br = assemble_builtin(src, obj);
+        if (br > 0) return 1;
+        if (br < 0 && assemble_file(src, obj, &ipaths, &defs)) { fprintf(stderr, "rcc: error: assembling '%s' failed\n", src); return 1; } }
       if (!c_only) { VPUSH(ldflags, obj); VPUSH(g_tmpfiles, obj); n_linkobjs++; }
     }
     if (c_only && !inputs.n) return 0;

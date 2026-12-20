@@ -4,8 +4,9 @@
 
 const char *tok_str(Tok *t) { return xstrndup(t->s, (size_t)t->len); }
 
-static bool is_idstart(int c) { return isalpha(c) || c == '_' || c == '$' || (c & 0x80); }
-static bool is_idchar(int c) { return isalnum(c) || c == '_' || c == '$' || (c & 0x80); }
+bool lex_asm_mode;
+static bool is_idstart(int c) { return isalpha(c) || c == '_' || (c == '$' && !lex_asm_mode) || (c & 0x80); }
+static bool is_idchar(int c) { return isalnum(c) || c == '_' || (c == '$' && !lex_asm_mode) || (c & 0x80); }
 
 static const struct { const char *s; int p; } puncts[] = {
   {"<<=", P_SHLEQ}, {">>=", P_SHREQ}, {"...", P_ELLIPSIS}, {"->", P_ARROW}, {"++", P_INC}, {"--", P_DEC},

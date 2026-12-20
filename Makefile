@@ -51,6 +51,7 @@ check: $(B)/rcc
 	sh tests/driver.sh
 	sh tests/shared.sh
 	sh tests/asm.sh
+	sh tests/asmfile.sh
 	sh tests/c/run.sh
 	sh tests/cross.sh
 	sh tests/abi/run.sh

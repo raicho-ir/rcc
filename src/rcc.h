@@ -267,4 +267,5 @@ extern int opt_default_vis;     /* -fvisibility= */
 extern bool opt_werror, opt_nowarn;
 extern bool opt_wall;
 extern bool opt_pedantic;
+extern bool lex_asm_mode;
 #endif

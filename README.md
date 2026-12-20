@@ -27,4 +27,6 @@ Status:
 Tests: `make check` (differential tests against the system C compiler, cross targets under qemu-user, ABI interop with gcc).
 
 Supported: C99 `_Complex`, `__int128`, GNU `__attribute__` (constructor, destructor, cleanup, alias, visibility, packed, aligned, weak, section), `#pragma pack`, x86_64 extended inline assembly (built-in assembler, no external tools; AT&T syntax, integer instructions, local labels, no symbol references), K&R definitions, `#line`, `_Pragma` (ignored), weak references, struct `va_arg` on SysV, computed goto.
+
+`.s` / `.S` input files on x86_64 are assembled by the same built-in assembler (sections, symbols, relocations, TLS, `.S` goes through the rcc preprocessor); other targets still use the system `cc`.
 Not yet: true 80-bit `long double` (it is `double`).
