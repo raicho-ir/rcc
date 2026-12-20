@@ -26,5 +26,5 @@ Status:
 
 Tests: `make check` (differential tests against the system C compiler, cross targets under qemu-user, ABI interop with gcc).
 
-Supported: K&R definitions, `#line`, `_Pragma` (ignored), weak references, struct `va_arg` on SysV, computed goto.
-Not yet: true 80-bit `long double` (it is `double`), thread-local storage.
+Supported: C99 `_Complex`, `__int128`, GNU `__attribute__` (constructor, destructor, cleanup, alias, visibility, packed, aligned, weak, section), `#pragma pack`, x86_64 extended inline assembly (assembled with the system assembler; AT&T syntax, no symbol references), K&R definitions, `#line`, `_Pragma` (ignored), weak references, struct `va_arg` on SysV, computed goto.
+Not yet: true 80-bit `long double` (it is `double`).

@@ -49,6 +49,7 @@ $(B)/rcc: $(OBJ) $(LIB)
 check: $(B)/rcc
 	sh tests/multi.sh
 	sh tests/driver.sh
+	sh tests/shared.sh
 	sh tests/c/run.sh
 	sh tests/cross.sh
 	sh tests/abi/run.sh
