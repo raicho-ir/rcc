@@ -152,6 +152,7 @@ static rch_vis obj_vis(const Obj *o) {
   return v == 1 ? RCH_VIS_HIDDEN : v == 2 ? RCH_VIS_PROTECTED : RCH_VIS_DEFAULT;
 }
 static rch_sym obj_sym(Obj *o) {
+  if (o->alias_obj) return obj_sym(o->alias_obj);
   if (o->gidx < 0) {
     if (o->is_func) {
       rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), RCH_CC_C);
@@ -200,7 +201,7 @@ static bool has_cf(Node *n) {
   if (!n) return false;
   switch (n->k) {
     case N_LOGAND: case N_LOGOR: case N_COND: case N_STMTEXPR: return true;
-    case N_NUM: case N_FNUM: case N_STR: case N_VAR: return false;
+    case N_NUM: case N_FNUM: case N_CXNUM: case N_STR: case N_VAR: return false;
     default: break;
   }
   if (has_cf(n->lhs) || has_cf(n->rhs) || has_cf(n->cond) || has_cf(n->then) || has_cf(n->els)) return true;
@@ -490,6 +491,20 @@ static rch_val gen_expr(Node *n) {
       return iconst(t, n->ival);
     }
     case N_FNUM: return rch_fconst(B, rtype(ty), n->fval);
+    case N_CXNUM: {
+      Type *ct = unqual(n->ty);
+      rch_val tmp = temp_agg_slot(ct->size);
+      if (ct->is_complex) {
+        Type *rt = unqual(ct->members->ty);
+        rch_type t = rtype(rt);
+        rch_store(B, t, tmp, rch_fconst(B, t, n->fval), ca(t, 8));
+        rch_store(B, t, ptr_off(tmp, rt->size), rch_fconst(B, t, n->fval2), ca(t, 8));
+      } else {
+        rch_store(B, RCH_I64, tmp, iconst(RCH_I64, n->ival), 3);
+        rch_store(B, RCH_I64, ptr_off(tmp, 8), iconst(RCH_I64, n->ival_hi), 3);
+      }
+      return tmp;
+    }
     case N_STR: return rch_globaladdr(B, obj_sym(new_string_obj(n->str, n->slen, n->ty, n->loc)));
     case N_VAR: {
       rch_val a = gen_addr(n);
@@ -1100,37 +1115,6 @@ static void gen_asm_helper(Obj *o) {
   F = NULL;
 }
 
-static void gen_alias_thunk(Obj *o, Obj *t) {
-  Type *ft = unqual(o->ty);
-  rch_type pt[256];
-  size_t np, i;
-  rch_func *f;
-  rch_block *entry;
-  rch_val args[256], r;
-  rch_type rty, rty2;
-  unsigned nx, q;
-  pool_reset();
-  FN = o;
-  (void)obj_sym(o);
-  f = rch_func_at(M, (size_t)o->gidx);
-  F = f;
-  { size_t nf_; np = abi_params(ft, pt, 250, &nf_); }
-  { rch_type bt[256]; for (i = 0; i < np; i++) bt[i] = (rch_type)(pt[i] & 0x0f); entry = rch_block_new(f, np, bt); }
-  begin_block(entry);
-  cur_loc = (Loc){-1, 0, 0};
-  for (i = 0; i < np; i++) args[i] = rch_block_arg(entry, i);
-  rty = ret_rtype(ft->base); rty2 = ret_rtype2(ft->base); nx = ret_nextra(ft->base);
-  r = rch_call(B, (uint32_t)(obj_sym(t) & 0x7fffffffu), args, np);
-  if (rty == RCH_VOID) { rch_ret(B, RCH_NOVAL); }
-  else {
-    rch_val x[3];
-    for (q = 0; q < nx; q++) x[q] = rch_getret2(B, rty2);
-    for (q = 0; q < nx; q++) rch_setret2(B, rty2, x[q]);
-    rch_ret(B, r);
-  }
-  F = NULL;
-}
-
 rch_module *codegen_unit(const char *name, bool debug) {
   int i;
   src_name = name;
@@ -1140,11 +1124,11 @@ rch_module *codegen_unit(const char *name, bool debug) {
   (void)gen_expr_wrap;
   for (i = 0; i < unit.globals.n; i++) {
     Obj *o = unit.globals.d[i];
-    if (o->is_func && !o->is_def && o->alias_target) {
+    if (o->alias_target && !o->is_def) {
       int j;
       for (j = 0; j < unit.globals.n; j++) {
         Obj *t = unit.globals.d[j];
-        if (t->is_func && t->is_def && t->body && !strcmp(t->name, o->alias_target)) { o->is_def = true; o->body = NULL; o->alias_obj = t; break; }
+        if (t != o && t->is_def && t->is_func == o->is_func && !strcmp(t->name, o->alias_target)) { o->alias_obj = t; break; }
       }
       if (!o->alias_obj) warn_at(o->loc, "alias target '%s' not defined in this unit", o->alias_target);
     }
@@ -1152,7 +1136,7 @@ rch_module *codegen_unit(const char *name, bool debug) {
   /* functions first (they may create string and static objects), then data */
   for (i = 0; i < unit.globals.n; i++) {
     Obj *o = unit.globals.d[i];
-    if (o->is_func && o->alias_obj) { gen_alias_thunk(o, o->alias_obj); continue; }
+    if (o->alias_obj) continue;
     if (o->is_func && o->asm_bytes) { gen_asm_helper(o); continue; }
     if (o->is_func && o->is_def && o->body) {
       if (o->is_static && o->is_inline && !o->is_used) continue;
@@ -1166,6 +1150,10 @@ rch_module *codegen_unit(const char *name, bool debug) {
     if (o->is_static && o->name[0] == '.' && o->gidx < 0 && o->name[1] == 'L') { /* anonymous: only if referenced */ continue; }
     if (o->is_static && o->gidx < 0 && !o->is_used && o->init_data == NULL && 0) continue;
     (void)obj_sym(o);
+  }
+  for (i = 0; i < unit.globals.n; i++) {
+    Obj *o = unit.globals.d[i];
+    if (o->alias_obj && !o->is_local) rch_module_add_alias(M, sym_name(o), obj_sym(o->alias_obj), o->is_static ? RCH_LINK_INTERNAL : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, obj_vis(o));
   }
   (void)obj_done;
   (void)fn_label_blocks;

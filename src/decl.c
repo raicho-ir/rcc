@@ -1018,6 +1018,12 @@ static void init2(Initializer *in) {
     {
       Tok *save = tok;
       Node *e = assign_expr();
+      if (is_i128(t) && is_integer(unqual(e->ty)) && is_const_node(e)) {
+        Node *c = new_node(N_CXNUM, e->loc);
+        int64_t v = const_eval(e);
+        c->ty = t; c->ival = v; c->ival_hi = (!unqual(e->ty)->is_unsigned && v < 0) ? -1 : 0;
+        in->expr = c; return;
+      }
       if (IS_XT(t) && (IS_XT(e->ty) || is_numeric(unqual(rvalue(e)->ty)))) e = xcast(rvalue(e), t);
       if (is_aggregate(unqual(e->ty)) && same_type(unqual(e->ty), t)) { in->expr = e; return; }
       tok = save;
@@ -1191,6 +1197,18 @@ static void write_gvar(Obj *var, Initializer *in, Type *ty, int off, uint8_t *bu
     return;
   }
   if (in->expr == NULL) return;
+  if (in->expr->k == N_CXNUM) {
+    if (t->is_complex) {
+      Type *rt = unqual(t->members->ty);
+      int k;
+      for (k = 0; k < 2; k++) {
+        double d = k ? in->expr->fval2 : in->expr->fval;
+        if (rt->k == TY_FLOAT) { float f = (float)d; uint32_t u; memcpy(&u, &f, 4); put_bytes(buf, off + k * 4, u, 4); }
+        else { uint64_t u; memcpy(&u, &d, 8); put_bytes(buf, off + k * 8, u, 8); }
+      }
+    } else { put_bytes(buf, off, (uint64_t)in->expr->ival, 8); put_bytes(buf, off + 8, (uint64_t)in->expr->ival_hi, 8); }
+    return;
+  }
   if (is_aggregate(t)) { error_at(in->expr->loc, "initializer element is not constant"); return; }
   if (is_flonum(t)) {
     double d = const_double(in->expr);
@@ -1489,6 +1507,7 @@ static void global_declaration(Type *base, VarAttr *attr) {
       continue;
     }
     v = declare_global(name, ty, &da, nl);
+    apply_special(v, &da);
     v->is_extern = da.is_extern && !at_p('=');
     if (at_p('=')) {
       Initializer *in;

@@ -42,6 +42,20 @@ static Node *fzero(Type *t, Loc loc) { Node *f = new_node(N_FNUM, loc); f->fval 
 
 typedef struct { Obj *tv; Type *rt; bool cplx; } Opnd;
 
+/* constant operands (folded at parse time so that static initialisers work) */
+static bool cx_isconst(Node *e, double *re, double *im) {
+  if (e->k == N_CXNUM && unqual(e->ty)->is_complex) { *re = e->fval; *im = e->fval2; return true; }
+  if (e->k == N_FNUM) { *re = e->fval; *im = 0; return true; }
+  if (e->k == N_NUM) { *re = unqual(e->ty)->is_unsigned ? (double)(uint64_t)e->ival : (double)e->ival; *im = 0; return true; }
+  return false;
+}
+static Node *cx_const(Type *R, double re, double im, Loc loc) {
+  Node *n = new_node(N_CXNUM, loc);
+  if (unqual(R)->k == TY_FLOAT) { re = (double)(float)re; im = (double)(float)im; }
+  n->fval = re; n->fval2 = im; n->ty = complex_of(R);
+  return n;
+}
+
 static int frank(Type *t) { t = unqual(t); return t->k == TY_LDOUBLE ? 3 : t->k == TY_DOUBLE ? 2 : t->k == TY_FLOAT ? 1 : 0; }
 
 static Node *rpart(Opnd *o, int imag, Loc loc) {
@@ -100,6 +114,18 @@ Node *cx_binop(BinOp op, Node *l, Node *r, Loc loc) {
     else if (is_complex(r->ty) && !is_complex(l->ty)) R = !lr || frank(rr) >= frank(lr) ? rr : lr;
     else R = !rr || (lr && frank(lr) >= frank(rr)) ? lr : rr;
     if (!R) R = ty_double;
+  }
+  {
+    double lre, lim, rre, rim;
+    if (cx_isconst(l, &lre, &lim) && cx_isconst(r, &rre, &rim) && (op == B_ADD || op == B_SUB || op == B_MUL || op == B_DIV)) {
+      double d;
+      switch (op) {
+        case B_ADD: return cx_const(R, lre + rre, lim + rim, loc);
+        case B_SUB: return cx_const(R, lre - rre, lim - rim, loc);
+        case B_MUL: return cx_const(R, lre * rre - lim * rim, lre * rim + lim * rre, loc);
+        default: d = rre * rre + rim * rim; return cx_const(R, (lre * rre + lim * rim) / d, (lim * rre - lre * rim) / d, loc);
+      }
+    }
   }
   seq[ns++] = opnd_init(&a, l, R, loc);
   seq[ns++] = opnd_init(&b, r, R, loc);
@@ -162,6 +188,7 @@ Node *cx_binop(BinOp op, Node *l, Node *r, Loc loc) {
 
 Node *cx_neg(Node *e, Loc loc) {
   Node *seq[8], *rv, *re, *im;
+  if (e->k == N_CXNUM) return cx_const(cx_real_type(e->ty), -e->fval, -e->fval2, loc);
   int ns = 0;
   Opnd a;
   Type *R = cx_real_type(e->ty);
@@ -174,6 +201,7 @@ Node *cx_neg(Node *e, Loc loc) {
 
 Node *cx_conj(Node *e, Loc loc) {
   Node *seq[8], *rv, *im;
+  if (e->k == N_CXNUM) return cx_const(cx_real_type(e->ty), e->fval, -e->fval2, loc);
   int ns = 0;
   Opnd a;
   Type *R = cx_real_type(e->ty);
@@ -191,6 +219,7 @@ Node *cx_cast(Node *e, Type *to) {
   Opnd a;
   if (is_complex(to)) {
     Type *R = cx_real_type(to);
+    { double re, im; if (cx_isconst(e, &re, &im)) return cx_const(R, re, im, loc); }
     if (is_complex(e->ty)) {
       if (unqual(cx_real_type(e->ty)) == unqual(R)) return e;
       seq[ns++] = opnd_init(&a, e, cx_real_type(e->ty), loc);
@@ -219,6 +248,7 @@ Node *cx_cast(Node *e, Type *to) {
 
 Node *cx_make(Node *re, Node *im, Loc loc) {
   Node *seq[4], *rv;
+  if (re->k == N_FNUM && im->k == N_FNUM) return cx_const(unqual(re->ty), re->fval, im->fval, loc);
   int ns = 0;
   Type *R = unqual(re->ty);
   rv = make_result(R, re, new_cast(im, R), seq, &ns, loc);

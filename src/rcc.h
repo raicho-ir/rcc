@@ -160,7 +160,7 @@ const char *type_str(Type *t);
 
 /* --------------------------------------------------------------- AST */
 typedef enum {
-  N_NUM, N_FNUM, N_STR, N_VAR, N_ADDR, N_DEREF, N_MEMBER, N_CALL, N_NEG, N_NOT, N_LNOT, N_BIN,
+  N_NUM, N_FNUM, N_CXNUM, N_STR, N_VAR, N_ADDR, N_DEREF, N_MEMBER, N_CALL, N_NEG, N_NOT, N_LNOT, N_BIN,
   N_ASSIGN, N_OPASSIGN, N_PREINC, N_POSTINC, N_COND, N_COMMA, N_LOGAND, N_LOGOR, N_CAST, N_STMTEXPR,
   N_VASTART, N_VAARG, N_VAEND, N_VACOPY, N_ALLOCA, N_BUILTIN,
   N_BLOCK, N_IF, N_FOR, N_DO, N_SWITCH, N_CASE, N_DEFAULT, N_BREAK, N_CONT, N_GOTO, N_LABEL, N_CLEANUP, N_RETURN,
@@ -180,7 +180,8 @@ struct Node {
   Node *args;            /* call arguments */
   BinOp op;
   int64_t ival;
-  double fval;
+  double fval, fval2;     /* N_FNUM value; N_CXNUM: real and imaginary part */
+  int64_t ival_hi;          /* N_CXNUM of __int128 type: high word */
   const char *str;       /* string literal bytes (with trailing NUL), label name */
   int slen;
   Obj *var;
