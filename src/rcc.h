@@ -125,6 +125,7 @@ struct Type {
   bool complete;
   bool flexible;         /* last member is a flexible array */
   bool packed;
+  bool is_complex;
   int pack;
   int user_align;
   const char *tag;

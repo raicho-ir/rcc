@@ -26,6 +26,7 @@ Node *new_cast(Node *e, Type *to) {
   Node *n;
   Type *from = unqual(e->ty);
   Type *t = unqual(to);
+  if ((is_complex(from) || is_complex(t)) && from != t) return cx_cast(e, to);
   if (from == t || (from->k == t->k && same_type(from, t) && !is_aggregate(t))) { return e; }
   if (e->k == N_NUM && (is_integer(t) || t->k == TY_PTR) && (is_integer(from) || from->k == TY_PTR)) {
     Node *c = new_num(wrap_int(e->ival, t), to, e->loc);
@@ -109,6 +110,7 @@ Node *new_binary(BinOp op, Node *l, Node *r, Loc loc) {
 
 static Node *arith_bin(BinOp op, Node *l, Node *r, Loc loc) {
   l = rvalue(l); r = rvalue(r);
+  if (is_complex(l->ty) || is_complex(r->ty)) return cx_binop(op, l, r, loc);
   if (!is_numeric(unqual(l->ty)) || !is_numeric(unqual(r->ty))) { error_at(loc, "invalid operands to binary operator"); return new_num(0, ty_int, loc); }
   if ((op == B_MOD || op == B_AND || op == B_OR || op == B_XOR) && (is_flonum(l->ty) || is_flonum(r->ty))) {
     error_at(loc, "invalid operands to integer operator");
@@ -151,7 +153,7 @@ static int ptr_elem_size(Type *t) {
 
 Node *new_add(Node *l, Node *r, Loc loc) {
   l = rvalue(l); r = rvalue(r);
-  if (is_numeric(unqual(l->ty)) && is_numeric(unqual(r->ty))) return arith_bin(B_ADD, l, r, loc);
+  if ((is_numeric(unqual(l->ty)) || is_complex(l->ty)) && (is_numeric(unqual(r->ty)) || is_complex(r->ty))) return arith_bin(B_ADD, l, r, loc);
   if (unqual(l->ty)->k != TY_PTR && unqual(r->ty)->k == TY_PTR) { Node *t = l; l = r; r = t; }
   if (unqual(l->ty)->k == TY_PTR && is_integer(unqual(r->ty))) {
     Node *n;
@@ -169,7 +171,7 @@ Node *new_add(Node *l, Node *r, Loc loc) {
 
 Node *new_sub(Node *l, Node *r, Loc loc) {
   l = rvalue(l); r = rvalue(r);
-  if (is_numeric(unqual(l->ty)) && is_numeric(unqual(r->ty))) return arith_bin(B_SUB, l, r, loc);
+  if ((is_numeric(unqual(l->ty)) || is_complex(l->ty)) && (is_numeric(unqual(r->ty)) || is_complex(r->ty))) return arith_bin(B_SUB, l, r, loc);
   if (unqual(l->ty)->k == TY_PTR && is_integer(unqual(r->ty))) {
     Node *n;
     r = new_cast(r, ty_long->size == 8 ? ty_long : ty_llong);
@@ -207,6 +209,7 @@ Node *new_assign(Node *l, Node *r, Loc loc) {
   Type *lt = unqual(l->ty);
   need_lvalue(l);
   if (lt->k == TY_ARRAY) { error_at(loc, "array type is not assignable"); return l; }
+  if (is_complex(lt) && !same_type(lt, unqual(r->ty))) r = cx_cast(rvalue(r), lt);
   if (is_aggregate(lt)) {
     if (!same_type(lt, unqual(r->ty))) error_at(loc, "incompatible types in assignment (%s from %s)", type_str(lt), type_str(r->ty));
   } else {
@@ -377,12 +380,22 @@ static Node *num_lit(Tok *t) {
   {
     double d = strtod(s, &e);
     Type *ty = ty_double;
-    if (*e == 'f' || *e == 'F') { ty = ty_float; e++; }
-    else if (*e == 'l' || *e == 'L') { ty = ty_ldouble; e++; }
+    bool imag = false;
+    while (*e && strchr("fFlLiIjJ", *e)) {
+      if (*e == 'f' || *e == 'F') ty = ty_float;
+      else if (*e == 'l' || *e == 'L') ty = ty_ldouble;
+      else imag = true;
+      e++;
+    }
     if (*e) error_at(t->loc, "invalid suffix '%s' on floating constant", e);
     n = new_node(N_FNUM, t->loc);
     n->fval = ty == ty_float ? (double)(float)d : d;
     n->ty = ty;
+    if (imag) {
+      Node *zero = new_node(N_FNUM, t->loc);
+      zero->fval = 0.0; zero->ty = ty;
+      return cx_make(zero, n, t->loc);
+    }
     return n;
   }
 }
@@ -578,10 +591,24 @@ Node *expr(void) {
 }
 
 static Node *to_opassign(BinOp op, Node *l, Node *r, Loc loc) {
-  Node *n = new_node(N_OPASSIGN, loc);
+  Node *n;
   Type *lt = unqual(l->ty);
   need_lvalue(l);
   r = rvalue(r);
+  if (is_complex(lt) || is_complex(r->ty)) {
+    /* tmp = &l; *tmp = *tmp op r */
+    Obj *p = new_lvar("", pointer_to(l->ty), loc);
+    Node *ad = new_node(N_ADDR, loc), *d1 = new_node(N_DEREF, loc), *d2 = new_node(N_DEREF, loc), *c = new_node(N_COMMA, loc), *val;
+    ad->lhs = l; ad->ty = pointer_to(l->ty);
+    d1->lhs = new_var_node(p, loc); d1->ty = l->ty;
+    d2->lhs = new_var_node(p, loc); d2->ty = l->ty;
+    val = arith_bin(op, d2, r, loc);
+    c->lhs = new_assign(new_var_node(p, loc), ad, loc);
+    c->rhs = new_assign(d1, val, loc);
+    c->ty = c->rhs->ty;
+    return c;
+  }
+  n = new_node(N_OPASSIGN, loc);
   n->op = op;
   n->lhs = l;
   n->ty = lt;
@@ -620,6 +647,7 @@ Node *assign_expr(void) {
 }
 
 static Node *log_or(void);
+static Node *truth(Node *e) { e = rvalue(e); return is_complex(e->ty) ? cx_cast(e, ty_bool) : e; }
 Node *cond_expr(void) {
   Node *c = log_or(), *n, *a, *b;
   Loc loc = tok->loc;
@@ -638,7 +666,11 @@ Node *cond_expr(void) {
     if (!at_p(':')) error_at(tok->loc, "expected ':' in conditional expression"); else adv();
     b = rvalue(cond_expr());
     n = new_node(N_COND, loc);
-    n->cond = c;
+    n->cond = truth(c);
+  }
+  if (is_complex(a->ty) != is_complex(b->ty) && (is_complex(a->ty) || is_complex(b->ty)) && (is_numeric(unqual(a->ty)) || is_numeric(unqual(b->ty)))) {
+    Type *ct = is_complex(a->ty) ? a->ty : b->ty;
+    a = cx_cast(a, ct); b = cx_cast(b, ct);
   }
   ta = unqual(a->ty); tb = unqual(b->ty);
   if (is_numeric(ta) && is_numeric(tb)) {
@@ -663,7 +695,7 @@ static Node *log_or(void) {
   while (at_p(P_OROR)) {
     Node *x = new_node(N_LOGOR, tok->loc);
     adv();
-    x->lhs = rvalue(n); x->rhs = rvalue(log_and());
+    x->lhs = truth(n); x->rhs = truth(log_and());
     x->ty = ty_int;
     n = x;
   }
@@ -675,7 +707,7 @@ static Node *log_and(void) {
   while (at_p(P_ANDAND)) {
     Node *x = new_node(N_LOGAND, tok->loc);
     adv();
-    x->lhs = rvalue(n); x->rhs = rvalue(bit_or());
+    x->lhs = truth(n); x->rhs = truth(bit_or());
     x->ty = ty_int;
     n = x;
   }
@@ -767,6 +799,7 @@ Node *cast_expr(void) {
       Node *e = cast_expr();
       Type *t = unqual(ty);
       if (t->k == TY_VOID) { Node *n = new_node(N_CAST, loc); n->lhs = e; n->ty = ty_void; return n; }
+      if (is_complex(t) && !same_type(t, e->ty)) return cx_cast(rvalue(e), ty);
       if (is_aggregate(t)) { if (!same_type(t, e->ty)) error_at(loc, "cannot cast to aggregate type"); return e; }
       e = rvalue(e);
       if (!is_scalar(unqual(e->ty))) error_at(loc, "invalid cast operand");
@@ -796,11 +829,12 @@ static Node *new_incdec(Node *l, int step, bool post, Loc loc) {
 
 Node *unary_expr(void) {
   Loc loc = tok->loc;
-  if (at_p('+')) { Node *e; adv(); e = rvalue(cast_expr()); if (!is_numeric(unqual(e->ty))) error_at(loc, "invalid operand to unary +"); return new_cast(e, is_integer(e->ty) ? int_promote(e->ty) : e->ty); }
+  if (at_p('+')) { Node *e; adv(); e = rvalue(cast_expr()); if (is_complex(e->ty)) return e; if (!is_numeric(unqual(e->ty))) error_at(loc, "invalid operand to unary +"); return new_cast(e, is_integer(e->ty) ? int_promote(e->ty) : e->ty); }
   if (at_p('-')) {
     Node *e, *n;
     adv();
     e = rvalue(cast_expr());
+    if (is_complex(e->ty)) return cx_neg(e, loc);
     if (!is_numeric(unqual(e->ty))) { error_at(loc, "invalid operand to unary -"); return e; }
     e = new_cast(e, is_integer(e->ty) ? int_promote(e->ty) : e->ty);
     if (e->k == N_NUM) return new_num(wrap_int(-e->ival, e->ty), e->ty, loc);
@@ -831,11 +865,28 @@ Node *unary_expr(void) {
     if (unqual(n->ty)->k == TY_FUNC) return rvalue(n) , n; /* *fp is the function designator */
     return n;
   }
-  if (at_p('!')) { Node *e, *n; adv(); e = rvalue(cast_expr()); if (!is_scalar(unqual(e->ty))) error_at(loc, "invalid operand to '!'"); n = new_node(N_LNOT, loc); n->lhs = e; n->ty = ty_int; return n; }
+  if (at_p('!')) { Node *e, *n; adv(); e = truth(cast_expr()); if (!is_scalar(unqual(e->ty))) error_at(loc, "invalid operand to '!'"); n = new_node(N_LNOT, loc); n->lhs = e; n->ty = ty_int; return n; }
+  if (tok->k == T_ID && (!strcmp(tok_str(tok), "__real__") || !strcmp(tok_str(tok), "__imag__"))) {
+    bool im = tok_str(tok)[2] == 'i';
+    Node *e;
+    adv();
+    e = cast_expr();
+    if (is_complex(e->ty)) return cx_part(e, im, loc);
+    e = rvalue(e);
+    if (!im) return e;
+    return new_cast(new_num(0, ty_int, loc), e->ty);
+  }
+  if (tok->k == T_ID && !strcmp(tok_str(tok), "__builtin_complex")) {
+    Node *a, *b;
+    adv(); expect_p('(');
+    a = rvalue(assign_expr()); expect_p(','); b = rvalue(assign_expr()); expect_p(')');
+    return cx_make(a, b, loc);
+  }
   if (at_p('~')) {
     Node *e, *n;
     adv();
     e = rvalue(cast_expr());
+    if (is_complex(e->ty)) return cx_conj(e, loc);
     if (!is_integer(unqual(e->ty))) { error_at(loc, "invalid operand to '~'"); return e; }
     e = new_cast(e, int_promote(e->ty));
     if (e->k == N_NUM) return new_num(wrap_int(~e->ival, e->ty), e->ty, loc);
@@ -929,6 +980,7 @@ Node *unary_expr(void) {
           if (tok->k == T_EOF) { error_at(tok->loc, "unterminated argument list"); break; }
           if (cur != &head) { expect_p(','); }
           a = assign_expr();
+          if (p && is_complex(p->ty) && !same_type(p->ty, a->ty)) a = cx_cast(rvalue(a), p->ty);
           if (is_aggregate(unqual(a->ty))) {
             if (p && !same_type(p->ty, a->ty)) error_at(a->loc, "incompatible argument type");
           } else {

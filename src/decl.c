@@ -101,6 +101,11 @@ static Obj *new_gvar_obj(const char *name, Type *ty, Loc loc) {
   VPUSH(unit.globals, v);
   return v;
 }
+Obj *new_extern_func(const char *name, Type *fty) {
+  Obj *o = new_gvar_obj(name, fty, (Loc){0, 0, 0});
+  o->is_func = true; o->is_extern = true;
+  return o;
+}
 Obj *new_anon_gvar(Type *ty, Loc loc) {
   Obj *v = new_gvar_obj(xfmt(".L..%d", anon_counter++), ty, loc);
   v->is_static = true; v->is_def = true;
@@ -210,7 +215,7 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
   Type *ty = ty_int;
   int counter = 0;
   bool c = false, v = false, r = false;
-  bool seen_type = false;
+  bool seen_type = false, cplx = false;
   while (is_typename(tok)) {
     if (at_kw("typedef") || at_kw("static") || at_kw("extern") || at_kw("inline") || at_kw("__inline") || at_kw("__inline__") ||
         at_kw("_Thread_local") || at_kw("__thread") || at_kw("_Noreturn") || at_kw("register") || at_kw("auto")) {
@@ -258,11 +263,7 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
       ty = i128; adv(); counter += SP_OTHER; seen_type = true;
       continue;
     }
-    if (at_kw("_Complex") || at_kw("__complex__")) {
-      error_at(tok->loc, "'%.*s' is not supported", tok->len, tok->s);
-      adv();
-      continue;
-    }
+    if (at_kw("_Complex") || at_kw("__complex__")) { cplx = true; seen_type = true; adv(); continue; }
     if (at_kw("struct") || at_kw("union") || at_kw("enum") || at_kw("typeof") || at_kw("__typeof__") || at_kw("__typeof") ||
         at_kw("__builtin_va_list") || (find_sym(tok_str(tok), 0) && find_sym(tok_str(tok), 0)->tydef)) {
       if (counter) break;
@@ -322,6 +323,7 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
     adv();
   }
   (void)seen_type;
+  if (cplx) ty = complex_of(counter ? ty : ty_double);
   if (c || v || r) ty = qualified(ty, c, v, r);
   return ty;
 }
@@ -1023,6 +1025,7 @@ static void init2(Initializer *in) {
     {
       Tok *save = tok;
       Node *e = assign_expr();
+      if (t->is_complex && (is_complex(e->ty) || is_numeric(unqual(rvalue(e)->ty)))) e = cx_cast(rvalue(e), t);
       if (is_aggregate(unqual(e->ty)) && same_type(unqual(e->ty), t)) { in->expr = e; return; }
       tok = save;
     }

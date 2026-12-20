@@ -120,3 +120,15 @@ Node *primary_string(void);
 Node *primary(void);
 void resolve_gotos(void);
 #endif
+
+/* complex.c */
+bool is_complex(Type *t);
+Type *complex_of(Type *real);
+Type *cx_real_type(Type *t);
+Node *cx_part(Node *e, int imag, Loc loc);
+Node *cx_binop(BinOp op, Node *l, Node *r, Loc loc);
+Node *cx_neg(Node *e, Loc loc);
+Node *cx_conj(Node *e, Loc loc);
+Node *cx_cast(Node *e, Type *to);
+Obj *new_extern_func(const char *name, Type *fty);
+Node *cx_make(Node *re, Node *im, Loc loc);
