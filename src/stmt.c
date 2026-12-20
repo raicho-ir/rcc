@@ -45,7 +45,7 @@ static Node *cond_of(Loc loc) {
   Node *c;
   expect_p('(');
   c = rvalue(expr());
-  if (is_complex(c->ty)) c = cx_cast(c, ty_bool);
+  if (IS_XT(c->ty)) c = xcast(c, ty_bool);
   expect_p(')');
   if (!is_scalar(unqual(c->ty))) error_at(loc, "controlling expression must have scalar type");
   return c;
@@ -140,7 +140,7 @@ static Node *stmt(void) {
       Type *rt = cur_fn ? unqual(cur_fn->ty)->base : ty_int;
       expect_p(';');
       if (unqual(rt)->k == TY_VOID) { n->lhs = e; return with_cleanups(n, 0, loc); }
-      if (is_complex(rt) && !same_type(unqual(rt), unqual(e->ty))) e = cx_cast(rvalue(e), rt);
+      if (IS_XT(rt) && !same_type(unqual(rt), unqual(e->ty))) e = xcast(rvalue(e), rt);
       if (is_aggregate(unqual(rt))) {
         if (!same_type(unqual(rt), unqual(e->ty))) error_at(loc, "incompatible return type");
         n->lhs = e;

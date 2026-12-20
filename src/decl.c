@@ -216,6 +216,7 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
   int counter = 0;
   bool c = false, v = false, r = false;
   bool seen_type = false, cplx = false;
+  int want128 = 0;
   while (is_typename(tok)) {
     if (at_kw("typedef") || at_kw("static") || at_kw("extern") || at_kw("inline") || at_kw("__inline") || at_kw("__inline__") ||
         at_kw("_Thread_local") || at_kw("__thread") || at_kw("_Noreturn") || at_kw("register") || at_kw("auto")) {
@@ -250,17 +251,8 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
       continue;
     }
     if (at_kw("__int128") || at_kw("__int128_t") || at_kw("__uint128_t")) {
-      /* storage only: a 16-byte aligned opaque value (no arithmetic) so system headers that mention it still parse */
-      static Type *i128;
-      if (!i128) {
-        Type *st = new_type(TY_STRUCT, 16, 16);
-        Member *a = xmalloc(sizeof *a), *b = xmalloc(sizeof *b);
-        a->ty = ty_ullong; a->name = "lo"; a->offset = 0; a->next = b;
-        b->ty = ty_ullong; b->name = "hi"; b->offset = 8;
-        st->members = a; st->complete = true; st->tag = "__int128";
-        i128 = st;
-      }
-      ty = i128; adv(); counter += SP_OTHER; seen_type = true;
+      want128 = at_kw("__uint128_t") ? 2 : 1;
+      adv(); seen_type = true;
       continue;
     }
     if (at_kw("_Complex") || at_kw("__complex__")) { cplx = true; seen_type = true; adv(); continue; }
@@ -323,6 +315,7 @@ static Type *declspec_impl(VarAttr *attr, bool allow_storage) {
     adv();
   }
   (void)seen_type;
+  if (want128) ty = int128_type(want128 == 2 || (counter & SP_UNSIGNED));
   if (cplx) ty = complex_of(counter ? ty : ty_double);
   if (c || v || r) ty = qualified(ty, c, v, r);
   return ty;
@@ -1025,7 +1018,7 @@ static void init2(Initializer *in) {
     {
       Tok *save = tok;
       Node *e = assign_expr();
-      if (t->is_complex && (is_complex(e->ty) || is_numeric(unqual(rvalue(e)->ty)))) e = cx_cast(rvalue(e), t);
+      if (IS_XT(t) && (IS_XT(e->ty) || is_numeric(unqual(rvalue(e)->ty)))) e = xcast(rvalue(e), t);
       if (is_aggregate(unqual(e->ty)) && same_type(unqual(e->ty), t)) { in->expr = e; return; }
       tok = save;
     }

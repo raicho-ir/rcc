@@ -132,3 +132,13 @@ Node *cx_conj(Node *e, Loc loc);
 Node *cx_cast(Node *e, Type *to);
 Obj *new_extern_func(const char *name, Type *fty);
 Node *cx_make(Node *re, Node *im, Loc loc);
+
+/* int128.c */
+bool is_i128(Type *t);
+Type *int128_type(bool is_unsigned);
+Node *i128_binop(BinOp op, Node *l, Node *r, Loc loc);
+Node *i128_neg(Node *e, Loc loc);
+Node *i128_not(Node *e, Loc loc);
+Node *i128_cast(Node *e, Type *to);
+#define IS_XT(t) (is_complex(t) || is_i128(t))
+static inline Node *xcast(Node *e, Type *t) { return (is_complex(t) || is_complex(e->ty)) ? cx_cast(e, t) : i128_cast(e, t); }

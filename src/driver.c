@@ -79,7 +79,7 @@ static void predefined(void) {
   def("__CHAR_BIT__", "8");
   def("__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__"); def("__ORDER_LITTLE_ENDIAN__", "1234"); def("__ORDER_BIG_ENDIAN__", "4321");
   def("__LITTLE_ENDIAN__", "1");
-  def("__SIZEOF_INT__", "4"); def("__SIZEOF_SHORT__", "2"); def("__SIZEOF_LONG_LONG__", "8");
+  def("__SIZEOF_INT__", "4"); def("__SIZEOF_SHORT__", "2"); def("__SIZEOF_LONG_LONG__", "8"); def("__SIZEOF_INT128__", "16");
   def("__SIZEOF_FLOAT__", "4"); def("__SIZEOF_DOUBLE__", "8"); def("__SIZEOF_LONG_DOUBLE__", "8");
   def("__SIZEOF_POINTER__", "8"); def("__SIZEOF_SIZE_T__", "8"); def("__SIZEOF_WCHAR_T__", tgt.wchar_size == 2 ? "2" : "4");
   def("__SIZEOF_PTRDIFF_T__", "8");
