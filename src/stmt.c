@@ -310,18 +310,7 @@ static Node *stmt(void) {
   }
   if (at_p('{')) return compound_stmt();
   if (at_p(';')) { adv(); return new_node(N_NOP, loc); }
-  if (at_kw("__asm__") || at_kw("asm") || at_kw("__asm")) {
-    /* inline assembly is not supported in C source yet: skip the statement */
-    int d = 0;
-    adv();
-    while (at_kw("volatile") || at_kw("__volatile__") || at_kw("goto") || at_kw("inline")) adv();
-    if (!(at_p('(') && tok->next && tok->next->k == T_STR && tok->next->len == 2))
-      warn_at(loc, "inline assembly is ignored");
-    while (at_kw("volatile") || at_kw("__volatile__") || at_kw("goto") || at_kw("inline")) adv();
-    do { if (at_p('(')) d++; else if (at_p(')')) d--; adv(); } while (d > 0 && tok->k != T_EOF);
-    expect_p(';');
-    return new_node(N_NOP, loc);
-  }
+  if (at_kw("__asm__") || at_kw("asm") || at_kw("__asm")) { adv(); return parse_asm_stmt(loc); }
   {
     Node *e = expr();
     expect_p(';');

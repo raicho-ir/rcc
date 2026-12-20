@@ -546,6 +546,8 @@ bool is_const_expr(Node *n) {
 }
 
 /* a cheap structural test used by sizeof/array bounds/case labels to decide if an expression folds */
+static bool foldable(Node *n);
+bool is_const_node(Node *n) { return foldable(n); }
 static bool foldable(Node *n) {
   switch (n->k) {
     case N_NUM: case N_FNUM: return true;

@@ -157,7 +157,7 @@ static rch_sym obj_sym(Obj *o) {
       rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), RCH_CC_C);
       o->gidx = (int)rch_func_index(f);
       if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, o->is_weak ? RCH_FN_WEAKREF : 0);
-      else rch_func_set_attrs(f, obj_vis(o), o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0);
+      else rch_func_set_attrs(f, obj_vis(o), o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, (o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0) | (o->asm_bytes ? RCH_FN_NAKED | RCH_FN_NOINLINE : 0));
     } else {
       /* data: defined here or external declaration */
       uint32_t g = rch_global_new(M, sym_name(o), (uint64_t)(unqual(o->ty)->size > 0 ? unqual(o->ty)->size : 1), (uint32_t)(o->user_align > unqual(o->ty)->align ? o->user_align : unqual(o->ty)->align));
@@ -1079,6 +1079,27 @@ static void gen_function(Obj *fo) {
   F = NULL;
 }
 
+static int asm_gcount;
+static void gen_asm_helper(Obj *o) {
+  rch_func *f;
+  rch_block *entry;
+  rch_type pt[1] = {RCH_PTR};
+  uint32_t g;
+  pool_reset();
+  FN = o;
+  (void)obj_sym(o);
+  f = rch_func_at(M, (size_t)o->gidx);
+  F = f;
+  g = rch_global_new(M, xfmt(".Lasmcode%d", asm_gcount++), (uint64_t)o->asm_len, 1);
+  rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, RCH_LINK_INTERNAL, RCH_DLL_NONE, RCH_GF_CONST);
+  rch_global_set_init(M, g, o->asm_bytes, (uint64_t)o->asm_len);
+  entry = rch_block_new(f, 1, pt);
+  begin_block(entry);
+  rch_rawcode(B, g);
+  rch_ret(B, RCH_NOVAL);
+  F = NULL;
+}
+
 static void gen_alias_thunk(Obj *o, Obj *t) {
   Type *ft = unqual(o->ty);
   rch_type pt[256];
@@ -1132,6 +1153,7 @@ rch_module *codegen_unit(const char *name, bool debug) {
   for (i = 0; i < unit.globals.n; i++) {
     Obj *o = unit.globals.d[i];
     if (o->is_func && o->alias_obj) { gen_alias_thunk(o, o->alias_obj); continue; }
+    if (o->is_func && o->asm_bytes) { gen_asm_helper(o); continue; }
     if (o->is_func && o->is_def && o->body) {
       if (o->is_static && o->is_inline && !o->is_used) continue;
       gen_function(o);

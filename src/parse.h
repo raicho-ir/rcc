@@ -142,3 +142,5 @@ Node *i128_not(Node *e, Loc loc);
 Node *i128_cast(Node *e, Type *to);
 #define IS_XT(t) (is_complex(t) || is_i128(t))
 static inline Node *xcast(Node *e, Type *t) { return (is_complex(t) || is_complex(e->ty)) ? cx_cast(e, t) : i128_cast(e, t); }
+Node *parse_asm_stmt(Loc loc);
+bool is_const_node(Node *n);

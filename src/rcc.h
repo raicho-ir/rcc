@@ -227,6 +227,8 @@ struct Obj {
   const char *asm_name;
   const char *section;
   int user_align;
+  uint8_t *asm_bytes;     /* inline-asm helper: machine code of its body */
+  int asm_len;
   const char *alias_target;
   Obj *alias_obj;
   bool special_done;
