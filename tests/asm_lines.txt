@@ -1,0 +1,175 @@
+nop
+pause
+ret
+movq %rax, %rbx
+movq %r8, %r15
+movl %eax, %ebx
+movw %ax, %bx
+movb %al, %bl
+movb %sil, %dil
+movb %ah, %bl
+movq $5, %rax
+movq $-1, %r9
+movl $5, %eax
+movl $0x12345678, %r10d
+movw $7, %cx
+movb $3, %dl
+movb $3, %sil
+movq $0x123456789a, %rax
+movabsq $0x1122334455667788, %rcx
+movq (%rax), %rbx
+movq 8(%rax), %rbx
+movq -8(%rbp), %rbx
+movq 0x100(%rsp), %rbx
+movq (%rax,%rcx,8), %rdx
+movq 16(%rax,%rcx,4), %rdx
+movq (,%rcx,8), %rdx
+movq 0x1000, %rax
+movq %rax, (%r12)
+movq %rax, (%r13)
+movq %rax, 8(%rsp)
+movl $1, (%rax)
+movl $1, 4(%rax,%rbx,2)
+movq $1, (%rax)
+movb $1, (%rax)
+movw $1, (%rax)
+movq %fs:0x28, %rax
+movq %gs:(%rax), %rbx
+movq 8(%rip), %rax
+leaq 8(%rax,%rbx,2), %rcx
+leal (%rax,%rax,4), %edx
+addq %rbx, %rax
+addl $1, %eax
+addl $300, %ebx
+addq $1000, %rsp
+addq $-8, %rsp
+subq $8, %rsp
+andl $0xff, %eax
+orb $1, %al
+xorl %eax, %eax
+xorq %r10, %r10
+cmpq $0, (%rax)
+cmpl %eax, 4(%rbx)
+cmpb $0x20, %cl
+adcq %rdx, %rax
+sbbl $1, %edx
+addq (%rax), %rbx
+subl %eax, (%rbx)
+testl %eax, %eax
+testb $1, %al
+testq $0x100, %rbx
+testb %sil, %dil
+testl $1, (%rax)
+incl %eax
+incq (%rax)
+decb %cl
+negq %rax
+notl %ebx
+mulq %rbx
+imulq %rbx
+divl %ecx
+idivq (%rax)
+imulq %rbx, %rax
+imull $10, %ecx, %edx
+imulq $1000, (%rax), %rbx
+shlq $3, %rax
+shll %cl, %edx
+shrq %rax
+sarl $31, %eax
+rolq $13, %rbx
+rorl %cl, %eax
+shlb $1, %al
+pushq %rax
+pushq %r12
+popq %r15
+pushq $5
+pushq $1000
+pushq 8(%rax)
+popq (%rbx)
+xchgq %rax, %rbx
+xchgl %eax, %ecx
+xchgl %ecx, (%rdx)
+xchgb %al, (%rbx)
+lock cmpxchgl %ecx, (%rdx)
+lock cmpxchgq %rcx, (%rdx)
+lock xaddl %eax, (%rbx)
+lock addl $1, (%rax)
+lock incq (%rax)
+lock decl 4(%rax)
+bswapq %rax
+bswapl %r9d
+btq $5, %rax
+btsl %ecx, (%rax)
+btrq $63, (%rbx)
+btcl $3, %edx
+bsfq %rax, %rbx
+bsrl (%rax), %ecx
+popcntq %rax, %rbx
+lzcntl %eax, %ecx
+tzcntq (%rax), %rdx
+cmovel %ebx, %eax
+cmovneq %rcx, %rdx
+cmovgl (%rax), %ebx
+cmovbq %r8, %r9
+sete %al
+setne %sil
+setl (%rax)
+setg %r9b
+movzbl %al, %ecx
+movzbq (%rax), %rbx
+movzwl %ax, %edx
+movzwq (%rax), %rcx
+movsbl %cl, %eax
+movsbq %sil, %rax
+movswl (%rax), %ebx
+movslq %eax, %rbx
+movslq (%rax), %rdx
+cltq
+cqto
+cltd
+cwtl
+syscall
+cpuid
+rdtsc
+rdtscp
+xgetbv
+mfence
+lfence
+sfence
+hlt
+ud2
+int3
+int $0x80
+cld
+std
+leave
+rep movsb
+rep movsq
+rep stosb
+rep stosl
+repne scasb
+repe cmpsb
+lodsb
+stosq
+cmpxchg16b (%rdi)
+cmpxchg8b (%rdi)
+movntiq %rax, (%rdi)
+clflush (%rax)
+call *%rax
+call *8(%rax)
+jmp *%rbx
+jmp *(%rax,%rcx,8)
+.byte 1,2,3
+.long 0x12345678
+.quad 0x1122334455667788
+.word 0x1234
+.zero 4
+.ascii "ab"
+.asciz "cd"
+.align 8
+movb $3, %ah
+movb %ah, (%rax)
+xorb %ch, %dl
+leal (%eax,%ebx), %ecx
+movl (%r9d), %eax
+movl 4(%esi,%edi,2), %edx

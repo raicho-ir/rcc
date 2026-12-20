@@ -6,7 +6,7 @@
  * after the template.  The helper saves the callee-saved registers it touches, so the surrounding code sees
  * an ordinary function call (no register or memory state is assumed to survive besides the ABI's). */
 #include "parse.h"
-#include <unistd.h>
+#include "x86asm.h"
 #include <ctype.h>
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
@@ -96,59 +96,11 @@ static const char *opname(AOp *o, char mod, char *buf) {
   return buf;
 }
 
-static bool extract_text(const char *objpath, uint8_t **out, int *len) {
-  FILE *f = fopen(objpath, "rb");
-  uint8_t *d;
-  long sz;
-  uint64_t shoff;
-  int shnum, shstr, i;
-  bool ok = false, has_rela = false;
-  if (!f) return false;
-  fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
-  d = xmalloc((size_t)sz);
-  if (fread(d, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return false; }
-  fclose(f);
-  if (sz < 64 || memcmp(d, "\177ELF", 4) || d[4] != 2) return false;
-  memcpy(&shoff, d + 0x28, 8);
-  shnum = d[0x3c] | (d[0x3d] << 8); shstr = d[0x3e] | (d[0x3f] << 8);
-  {
-    uint64_t stroff;
-    memcpy(&stroff, d + shoff + (uint64_t)shstr * 64 + 0x18, 8);
-    for (i = 0; i < shnum; i++) {
-      uint8_t *sh = d + shoff + (uint64_t)i * 64;
-      uint32_t nm; uint64_t off, size;
-      memcpy(&nm, sh, 4); memcpy(&off, sh + 0x18, 8); memcpy(&size, sh + 0x20, 8);
-      if (!strcmp((char *)d + stroff + nm, ".text")) { *out = xmalloc(size ? size : 1); memcpy(*out, d + off, size); *len = (int)size; ok = true; }
-      if (!strcmp((char *)d + stroff + nm, ".rela.text") && size) has_rela = true;
-    }
-  }
-  return ok && !has_rela;
-}
-
 static bool assemble_text(const char *text, uint8_t **bytes, int *len) {
-  const char *cands[] = {getenv("CC"), "cc", "gcc", "clang", NULL};
-  const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
-  char *s = xfmt("%s/rcc_asm_%d_%d.s", tmp, (int)getpid(), asm_counter);
-  char *o = xfmt("%s/rcc_asm_%d_%d.o", tmp, (int)getpid(), asm_counter);
-  FILE *f = fopen(s, "w");
-  int ci;
-  bool ok = false;
-  if (!f) return false;
-  fputs(text, f);
-  fclose(f);
-  for (ci = 0; ci < 4 && !ok; ci++) {
-    char cmd[2048];
-    if (!cands[ci] || !cands[ci][0]) continue;
-    snprintf(cmd, sizeof cmd, "%s -c -x assembler '%s' -o '%s' 2>/dev/null", cands[ci], s, o);
-    if (system(cmd) == 0 && extract_text(o, bytes, len)) ok = true;
-  }
-  if (!ok) { /* repeat once, showing the assembler's diagnostics */
-    char cmd[2048];
-    snprintf(cmd, sizeof cmd, "%s -c -x assembler '%s' -o '%s'", cands[1] ? cands[1] : "cc", s, o);
-    if (system(cmd) == 0 && extract_text(o, bytes, len)) ok = true;
-  }
-  remove(s); remove(o);
-  return ok;
+  char err[256];
+  if (x86_assemble(text, bytes, len, err, sizeof err)) return true;
+  fprintf(stderr, "rcc: inline assembly: %s\n", err);
+  return false;
 }
 
 static Node *lelem(Obj *blk, int i, Loc loc) {
@@ -307,7 +259,7 @@ Node *parse_asm_stmt(Loc loc) {
       Type *ft;
       Node *call;
       if (!assemble_text(t, &bytes, &blen)) {
-        error_at(loc, "cannot assemble inline assembly (it must be self-contained x86_64 AT&T syntax without symbol references)");
+        error_at(loc, "cannot assemble inline assembly (built-in assembler: x86_64 AT&T syntax, integer instructions, no symbol references)");
         return new_node(N_NOP, loc);
       }
       pp = xmalloc(sizeof *pp);
