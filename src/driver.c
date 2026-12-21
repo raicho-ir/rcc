@@ -372,6 +372,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   FILE *f;
   struct memb { char *buf; size_t len; } mb = {0};
   if (tgt.os != OS_LINUX && !(tgt.os == OS_WINDOWS && tgt.arch == ARCH_X64)) return -1;
+  if (tgt.os == OS_LINUX) { const char *e = tgt.arch == ARCH_X64 ? "x86_64" : tgt.arch == ARCH_A64 ? "aarch64" : "riscv64"; (void)e; }
   in = xmalloc(sizeof *in * (size_t)(ldflags->n + 8));
   for (i = 0; i < ldflags->n; i++) {
     const char *a = ldflags->d[i];
@@ -418,7 +419,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   if (g_rcc_libc && !g_nostdlib) {
     int k;
     for (k = 0; k < libdirs.n; k++) {
-      const char *p = xfmt(tgt.os == OS_WINDOWS ? "%s/crt_win.o" : "%s/libc.a", (char *)libdirs.d[k]);
+      const char *p = xfmt(tgt.os == OS_WINDOWS ? "%s/crt_win.o" : tgt.arch == ARCH_A64 ? "%s/libc-aarch64.a" : tgt.arch == ARCH_RV64 ? "%s/libc-riscv64.a" : "%s/libc.a", (char *)libdirs.d[k]);
       size_t n;
       unsigned char *b = file_exists(p) ? slurp(p, &n) : NULL;
       if (b) { in[nin].name = xstrdup(p); in[nin].data = b; in[nin].len = n; nin++; break; }
@@ -581,8 +582,10 @@ static int rcc_main_impl(int argc, char **argv) {
   g_exedir = exe_dir(argv[0]);
   g_libdir_hint = xfmt("%s/../lib", g_exedir);
   set_target(target ? target : host_target());
-  if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && tgt.arch == ARCH_X64 && !file_exists("/usr/include/stdio.h") &&
-      (file_exists(xfmt("%s/libc.a", g_exedir)) || file_exists(xfmt("%s/libc.a", g_libdir_hint)))) g_rcc_libc = true;
+  if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && (strcmp(tgt.name, host_target()) != 0 || !file_exists("/usr/include/stdio.h"))) {
+    const char *lf = tgt.arch == ARCH_X64 ? "libc.a" : tgt.arch == ARCH_A64 ? "libc-aarch64.a" : "libc-riscv64.a";
+    if (file_exists(xfmt("%s/%s", g_exedir, lf)) || file_exists(xfmt("%s/%s", g_libdir_hint, lf))) g_rcc_libc = true;
+  }
   if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_WINDOWS && tgt.arch == ARCH_X64 &&
       (file_exists(xfmt("%s/crt_win.o", g_exedir)) || file_exists(xfmt("%s/crt_win.o", g_libdir_hint)))) g_rcc_libc = true;
   if (asm_inputs.n) {
@@ -642,7 +645,7 @@ static int rcc_main_impl(int argc, char **argv) {
   if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && tgt.arch == ARCH_X64 && !file_exists("/usr/include/stdio.h") &&
       (file_exists(xfmt("%s/libc.a", exe_dir(argv[0]))) || file_exists(xfmt("%s/libc.a", g_libdir_hint)))) g_rcc_libc = true;
   if (g_rcc_libc) {
-    if (tgt.arch != ARCH_X64 || (tgt.os != OS_LINUX && tgt.os != OS_WINDOWS)) { fprintf(stderr, "rcc: warning: the built-in runtime exists for x86_64 Linux and Windows only; ignoring -frcc-libc\n"); g_rcc_libc = false; }
+    if (!(tgt.os == OS_LINUX || (tgt.os == OS_WINDOWS && tgt.arch == ARCH_X64))) { fprintf(stderr, "rcc: warning: the built-in runtime exists for Linux and x86_64 Windows only; ignoring -frcc-libc\n"); g_rcc_libc = false; }
     else nosysinc = true;
   }
   if (!nostdinc) {

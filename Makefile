@@ -9,7 +9,7 @@ SRC := $(wildcard src/*.c)
 OBJ := $(SRC:src/%.c=$(B)/%.o)
 LIB := $(RAICHO)/build/libraicho.a
 
-all: $(B)/rcc libs libc $(B)/crt_win.o
+all: $(B)/rcc libs libc libc-cross $(B)/crt_win.o
 
 # static libraries: librcc.a (the compiler as a library, API in api/rcc.h) and libraicho.a (the backend);
 # on Windows (or WINLIB=1) they are also provided as rcc.lib / raicho.lib
@@ -63,7 +63,25 @@ $(B)/libc/%.o: libc/%.c libc/internal.h $(B)/rcc
 $(B)/libc/crt.o: libc/crt_x86_64.s $(B)/rcc
 	mkdir -p $(B)/libc
 	$(B)/rcc -c $< -o $@
-.PHONY: libc
+
+# the same library for aarch64 and riscv64 Linux (start-up code is encoded by tools/mkcrt)
+LIBC_CROSS_OBJ = $(patsubst %,$(B)/libc-$(1)/%.o,$(LIBC_SRC)) $(B)/libc-$(1)/crt.o
+libc-cross: $(B)/libc-aarch64.a $(B)/libc-riscv64.a
+$(B)/mkcrt: tools/mkcrt.c $(LIB) | $(B)
+	$(CC) -O1 -I$(RAICHO)/include tools/mkcrt.c $(LIB) -lm -o $@
+define CROSS_RULES
+$$(B)/libc-$(1)/%.o: libc/%.c libc/internal.h $$(B)/rcc
+	mkdir -p $$(B)/libc-$(1)
+	$$(B)/rcc -target $(1)-linux -nostdlibinc -Ilibc -c $$< -o $$@
+$$(B)/libc-$(1)/crt.o: $$(B)/mkcrt
+	mkdir -p $$(B)/libc-$(1)
+	$$(B)/mkcrt $(1) $$@
+$$(B)/libc-$(1).a: $$(call LIBC_CROSS_OBJ,$(1)) $$(B)/mkar
+	$$(B)/mkar $$@ $$(call LIBC_CROSS_OBJ,$(1))
+endef
+$(eval $(call CROSS_RULES,aarch64))
+$(eval $(call CROSS_RULES,riscv64))
+.PHONY: libc libc-cross
 
 check: $(B)/rcc $(B)/libc.a
 	sh tests/multi.sh

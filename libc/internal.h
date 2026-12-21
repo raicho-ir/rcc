@@ -9,6 +9,39 @@ long __syscall(long n, long a, long b, long c, long d, long e, long f);
 #define SYS3(n, a, b, c) __syscall(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
 #define SYS4(n, a, b, c, d) __syscall(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
 #define SYS6(n, a, b, c, d, e, f) __syscall(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
+#if defined(__aarch64__) || defined(__riscv)
+/* generic Linux system call table */
+#define RCC_GENERIC_SYS 1
+#define SYS_read 63
+#define SYS_write 64
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_lseek 62
+#define SYS_mmap 222
+#define SYS_munmap 215
+#define SYS_rt_sigaction 134
+#define SYS_ioctl 29
+#define SYS_faccessat 48
+#define SYS_pipe2 59
+#define SYS_dup 23
+#define SYS_dup3 24
+#define SYS_nanosleep 101
+#define SYS_getpid 172
+#define SYS_getppid 173
+#define SYS_clone 220
+#define SYS_execve 221
+#define SYS_exit 93
+#define SYS_wait4 260
+#define SYS_kill 129
+#define SYS_getcwd 17
+#define SYS_chdir 49
+#define SYS_renameat 38
+#define SYS_mkdirat 34
+#define SYS_unlinkat 35
+#define SYS_clock_gettime 113
+#define SYS_exit_group 94
+#define SYS_tgkill 131
+#else
 #define SYS_read 0
 #define SYS_write 1
 #define SYS_open 2
@@ -17,7 +50,6 @@ long __syscall(long n, long a, long b, long c, long d, long e, long f);
 #define SYS_mmap 9
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
-#define SYS_rt_sigprocmask 14
 #define SYS_ioctl 16
 #define SYS_access 21
 #define SYS_pipe 22
@@ -36,11 +68,11 @@ long __syscall(long n, long a, long b, long c, long d, long e, long f);
 #define SYS_mkdir 83
 #define SYS_rmdir 84
 #define SYS_unlink 87
-#define SYS_gettimeofday 96
 #define SYS_getppid 110
 #define SYS_clock_gettime 228
 #define SYS_exit_group 231
 #define SYS_tgkill 234
+#endif
 long __set_errno(long r); /* maps -errno results to errno, returns -1 */
 #define SYSRET(x) __set_errno(x)
 extern char **environ;
