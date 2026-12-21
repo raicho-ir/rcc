@@ -1,8 +1,13 @@
 #ifndef _RCC_TIME_H
 #define _RCC_TIME_H
 #include <stddef.h>
+#ifdef _WIN32
+typedef long long time_t;
+typedef long clock_t;
+#else
 typedef long time_t;
 typedef long clock_t;
+#endif
 struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; const char *tm_zone; };
 struct timespec { long tv_sec, tv_nsec; };
 #define CLOCKS_PER_SEC 1000000

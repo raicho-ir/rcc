@@ -9,7 +9,7 @@ SRC := $(wildcard src/*.c)
 OBJ := $(SRC:src/%.c=$(B)/%.o)
 LIB := $(RAICHO)/build/libraicho.a
 
-all: $(B)/rcc libs libc
+all: $(B)/rcc libs libc $(B)/crt_win.o
 
 # static libraries: librcc.a (the compiler as a library, API in api/rcc.h) and libraicho.a (the backend);
 # on Windows (or WINLIB=1) they are also provided as rcc.lib / raicho.lib
@@ -49,6 +49,9 @@ $(B)/rcc: $(OBJ) $(LIB)
 # the built-in C library (x86_64 Linux), compiled by rcc itself and archived by tools/mkar
 LIBC_SRC := unix string ctype malloc stdlib stdio printf scanf math time libgcc
 LIBC_OBJ := $(patsubst %,$(B)/libc/%.o,$(LIBC_SRC)) $(B)/libc/crt.o
+$(B)/crt_win.o: libc/crt_win.c $(B)/rcc
+	$(B)/rcc -target x86_64-windows -nostdlibinc -c $< -o $@
+
 libc: $(B)/libc.a
 $(B)/libc.a: $(LIBC_OBJ) $(B)/mkar
 	$(B)/mkar $@ $(LIBC_OBJ)
@@ -69,6 +72,7 @@ check: $(B)/rcc $(B)/libc.a
 	sh tests/asm.sh
 	sh tests/asmfile.sh
 	sh tests/libc.sh
+	sh tests/win.sh
 	sh tests/c/run.sh
 	sh tests/cross.sh
 	sh tests/abi/run.sh

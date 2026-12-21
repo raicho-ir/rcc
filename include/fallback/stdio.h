@@ -2,6 +2,9 @@
 #define _RCC_STDIO_H
 #include <stddef.h>
 #include <stdarg.h>
+#ifdef _WIN32
+struct _IO_FILE { char _pad[48]; };
+#endif
 typedef struct _IO_FILE FILE;
 typedef long fpos_t;
 #define EOF (-1)
@@ -15,10 +18,10 @@ typedef long fpos_t;
 #define FILENAME_MAX 4096
 #define FOPEN_MAX 16
 #ifdef _WIN32
-FILE *__acrt_iob_func(unsigned);
-#define stdin (__acrt_iob_func(0))
-#define stdout (__acrt_iob_func(1))
-#define stderr (__acrt_iob_func(2))
+FILE *__iob_func(void);
+#define stdin (__iob_func() + 0)
+#define stdout (__iob_func() + 1)
+#define stderr (__iob_func() + 2)
 #elif defined(__APPLE__)
 extern FILE *__stdinp, *__stdoutp, *__stderrp;
 #define stdin __stdinp

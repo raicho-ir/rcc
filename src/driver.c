@@ -371,7 +371,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   rch_obj *merged = NULL;
   FILE *f;
   struct memb { char *buf; size_t len; } mb = {0};
-  if (tgt.os != OS_LINUX) return -1;
+  if (tgt.os != OS_LINUX && !(tgt.os == OS_WINDOWS && tgt.arch == ARCH_X64)) return -1;
   in = xmalloc(sizeof *in * (size_t)(ldflags->n + 8));
   for (i = 0; i < ldflags->n; i++) {
     const char *a = ldflags->d[i];
@@ -401,6 +401,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
         unsigned char *b = file_exists(p) ? slurp(p, &n) : NULL;
         if (b) { in[nin].name = xstrdup(p); in[nin].data = b; in[nin].len = n; nin++; found = 1; }
       }
+      if (!found && tgt.os == OS_WINDOWS) continue;
       if (!found && (!strcmp(lib, "m") || !strcmp(lib, "c") || !strcmp(lib, "pthread") || !strcmp(lib, "dl") || !strcmp(lib, "rt") || !strcmp(lib, "gcc"))) continue;
       if (!found) { ret = -1; goto done; }
       continue;
@@ -417,7 +418,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   if (g_rcc_libc && !g_nostdlib) {
     int k;
     for (k = 0; k < libdirs.n; k++) {
-      const char *p = xfmt("%s/libc.a", (char *)libdirs.d[k]);
+      const char *p = xfmt(tgt.os == OS_WINDOWS ? "%s/crt_win.o" : "%s/libc.a", (char *)libdirs.d[k]);
       size_t n;
       unsigned char *b = file_exists(p) ? slurp(p, &n) : NULL;
       if (b) { in[nin].name = xstrdup(p); in[nin].data = b; in[nin].len = n; nin++; break; }
@@ -431,7 +432,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   f = fopen(outpath, "wb");
   if (!f) { fprintf(stderr, "rcc: error: cannot write '%s'\n", outpath); goto done; }
   err[0] = 0;
-  if (rch_obj_write_exe(merged, RCH_EXE_ELF, NULL, write_cb, f, err, sizeof err) != RCH_OK) {
+  if (rch_obj_write_exe(merged, tgt.os == OS_WINDOWS ? RCH_EXE_PE : RCH_EXE_ELF, NULL, write_cb, f, err, sizeof err) != RCH_OK) {
     fclose(f); remove(outpath);
     if (!g_rcc_libc) { snprintf(g_link_err, sizeof g_link_err, "%s", err[0] ? err : "built-in linker failed"); ret = -1; goto done; }
     if (!quiet) fprintf(stderr, "rcc: link error: %s\n", err[0] ? err : "built-in linker failed");
@@ -582,6 +583,8 @@ static int rcc_main_impl(int argc, char **argv) {
   set_target(target ? target : host_target());
   if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && tgt.arch == ARCH_X64 && !file_exists("/usr/include/stdio.h") &&
       (file_exists(xfmt("%s/libc.a", g_exedir)) || file_exists(xfmt("%s/libc.a", g_libdir_hint)))) g_rcc_libc = true;
+  if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_WINDOWS && tgt.arch == ARCH_X64 &&
+      (file_exists(xfmt("%s/crt_win.o", g_exedir)) || file_exists(xfmt("%s/crt_win.o", g_libdir_hint)))) g_rcc_libc = true;
   if (asm_inputs.n) {
     int ak;
     for (ak = 0; ak < asm_inputs.n; ak++) {
@@ -639,7 +642,7 @@ static int rcc_main_impl(int argc, char **argv) {
   if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && tgt.arch == ARCH_X64 && !file_exists("/usr/include/stdio.h") &&
       (file_exists(xfmt("%s/libc.a", exe_dir(argv[0]))) || file_exists(xfmt("%s/libc.a", g_libdir_hint)))) g_rcc_libc = true;
   if (g_rcc_libc) {
-    if (tgt.os != OS_LINUX || tgt.arch != ARCH_X64) { fprintf(stderr, "rcc: warning: the built-in libc exists for x86_64 Linux only; ignoring -frcc-libc\n"); g_rcc_libc = false; }
+    if (tgt.arch != ARCH_X64 || (tgt.os != OS_LINUX && tgt.os != OS_WINDOWS)) { fprintf(stderr, "rcc: warning: the built-in runtime exists for x86_64 Linux and Windows only; ignoring -frcc-libc\n"); g_rcc_libc = false; }
     else nosysinc = true;
   }
   if (!nostdinc) {

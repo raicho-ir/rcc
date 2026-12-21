@@ -37,3 +37,7 @@ Not yet: true 80-bit `long double` (it is `double`).
 * `libc/` is a C library written for rcc (x86_64 Linux, raw system calls): string, stdlib, malloc, stdio, printf/scanf, libm, time, unistd, signal, setjmp, `__int128`/complex support routines. `make` builds it as `build/libc.a` (next to `rcc`).
 * `-frcc-libc` selects it: the system headers are not searched (the headers in `include/fallback` are used) and `libc.a` is linked in. It is enabled automatically when the host has no `/usr/include/stdio.h` and a `libc.a` sits next to `rcc`. `-fno-rcc-libc` turns that off.
 * With that, `rcc hello.c -o hello` needs no compiler, assembler, linker or C library on the machine. Limits: x86_64 Linux only; `localtime` is UTC; no threads, sockets, `long double` or wide characters.
+
+### Windows (x86_64) without a system toolchain
+
+`rcc -target x86_64-windows prog.c -o prog.exe` links with the built-in linker (COFF objects are read, `.pdata` is kept) and needs only `build/crt_win.o` next to `rcc`. The C runtime is imported from `msvcrt.dll` (C99 math and conversion functions from `ucrtbase.dll`); undefined symbols that are not C library names are imported from `kernel32.dll`, and `"lib.dll!name"` imports any other DLL function. Wine runs the test programs (`tests/win.sh`); real Windows has not been tried. Note `snprintf` maps to `_snprintf`, and `long` is 32 bits as on every Windows ABI.
