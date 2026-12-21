@@ -9,7 +9,7 @@ SRC := $(wildcard src/*.c)
 OBJ := $(SRC:src/%.c=$(B)/%.o)
 LIB := $(RAICHO)/build/libraicho.a
 
-all: $(B)/rcc libs
+all: $(B)/rcc libs libc
 
 # static libraries: librcc.a (the compiler as a library, API in api/rcc.h) and libraicho.a (the backend);
 # on Windows (or WINLIB=1) they are also provided as rcc.lib / raicho.lib
@@ -46,12 +46,29 @@ $(B):
 $(B)/rcc: $(OBJ) $(LIB)
 	$(CC) $(OBJ) $(LIB) -lm -o $@
 
-check: $(B)/rcc
+# the built-in C library (x86_64 Linux), compiled by rcc itself and archived by tools/mkar
+LIBC_SRC := unix string ctype malloc stdlib stdio printf scanf math time libgcc
+LIBC_OBJ := $(patsubst %,$(B)/libc/%.o,$(LIBC_SRC)) $(B)/libc/crt.o
+libc: $(B)/libc.a
+$(B)/libc.a: $(LIBC_OBJ) $(B)/mkar
+	$(B)/mkar $@ $(LIBC_OBJ)
+$(B)/mkar: tools/mkar.c | $(B)
+	$(CC) -O1 tools/mkar.c -o $@
+$(B)/libc/%.o: libc/%.c libc/internal.h $(B)/rcc
+	mkdir -p $(B)/libc
+	$(B)/rcc -nostdlibinc -Ilibc -c $< -o $@
+$(B)/libc/crt.o: libc/crt_x86_64.s $(B)/rcc
+	mkdir -p $(B)/libc
+	$(B)/rcc -c $< -o $@
+.PHONY: libc
+
+check: $(B)/rcc $(B)/libc.a
 	sh tests/multi.sh
 	sh tests/driver.sh
 	sh tests/shared.sh
 	sh tests/asm.sh
 	sh tests/asmfile.sh
+	sh tests/libc.sh
 	sh tests/c/run.sh
 	sh tests/cross.sh
 	sh tests/abi/run.sh

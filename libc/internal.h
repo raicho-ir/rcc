@@ -1,0 +1,49 @@
+/* rcc libc - shared internals */
+#ifndef _RCC_LIBC_INTERNAL_H
+#define _RCC_LIBC_INTERNAL_H
+#include <stddef.h>
+#include <stdarg.h>
+long __syscall(long n, long a, long b, long c, long d, long e, long f);
+#define SYS1(n, a) __syscall(n, (long)(a), 0, 0, 0, 0, 0)
+#define SYS2(n, a, b) __syscall(n, (long)(a), (long)(b), 0, 0, 0, 0)
+#define SYS3(n, a, b, c) __syscall(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
+#define SYS4(n, a, b, c, d) __syscall(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
+#define SYS6(n, a, b, c, d, e, f) __syscall(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_open 2
+#define SYS_close 3
+#define SYS_lseek 8
+#define SYS_mmap 9
+#define SYS_munmap 11
+#define SYS_rt_sigaction 13
+#define SYS_rt_sigprocmask 14
+#define SYS_ioctl 16
+#define SYS_access 21
+#define SYS_pipe 22
+#define SYS_dup 32
+#define SYS_dup2 33
+#define SYS_nanosleep 35
+#define SYS_getpid 39
+#define SYS_fork 57
+#define SYS_execve 59
+#define SYS_exit 60
+#define SYS_wait4 61
+#define SYS_kill 62
+#define SYS_getcwd 79
+#define SYS_chdir 80
+#define SYS_rename 82
+#define SYS_mkdir 83
+#define SYS_rmdir 84
+#define SYS_unlink 87
+#define SYS_gettimeofday 96
+#define SYS_getppid 110
+#define SYS_clock_gettime 228
+#define SYS_exit_group 231
+#define SYS_tgkill 234
+long __set_errno(long r); /* maps -errno results to errno, returns -1 */
+#define SYSRET(x) __set_errno(x)
+extern char **environ;
+void __stdio_flush_all(void);
+void __run_atexit(void);
+#endif

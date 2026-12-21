@@ -342,6 +342,111 @@ static int assemble_file(const char *src, const char *obj, Vec *ipaths, Vec *def
   return 1;
 }
 
+
+/* ---- built-in static linking (ELF targets): no system linker involved ---- */
+static const char *g_libdir_hint;
+static bool g_rcc_libc, g_nostdlib;
+static const char *g_exedir;
+static char g_link_err[512];
+static unsigned char *slurp(const char *path, size_t *len) {
+  FILE *f = fopen(path, "rb");
+  unsigned char *b;
+  long n;
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+  b = xmalloc((size_t)n + 1);
+  if (fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); return NULL; }
+  fclose(f);
+  *len = (size_t)n;
+  return b;
+}
+static bool file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) { fclose(f); return true; } return false; }
+
+/* returns 0 on success, 1 on a link error (message printed), -1 when the built-in linker cannot take this command line */
+static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool quiet) {
+  Vec libdirs = {0}, names = {0};
+  rch_link_input *in;
+  int i, nin = 0, ret = 1;
+  char err[512] = "";
+  rch_obj *merged = NULL;
+  FILE *f;
+  struct memb { char *buf; size_t len; } mb = {0};
+  if (tgt.os != OS_LINUX) return -1;
+  in = xmalloc(sizeof *in * (size_t)(ldflags->n + 8));
+  for (i = 0; i < ldflags->n; i++) {
+    const char *a = ldflags->d[i];
+    if (!strncmp(a, "-L", 2)) { VPUSH(libdirs, a + 2); continue; }
+  }
+  if (g_exedir) VPUSH(libdirs, g_exedir);
+  if (g_libdir_hint) VPUSH(libdirs, g_libdir_hint);
+  if (obj) {
+    FILE *ms = open_memstream(&mb.buf, &mb.len);
+    rch_obj_write(obj, write_cb, ms);
+    fclose(ms);
+    in[nin].name = "<rcc>"; in[nin].data = (const unsigned char *)mb.buf; in[nin].len = mb.len; nin++;
+  }
+  for (i = 0; i < ldflags->n; i++) {
+    const char *a = ldflags->d[i];
+    if (!strncmp(a, "-L", 2)) continue;
+    if (!strcmp(a, "-static") || !strcmp(a, "-no-pie") || !strcmp(a, "-pie") || !strcmp(a, "-s") || !strcmp(a, "-nostdlib") ||
+        !strcmp(a, "-nostartfiles") || !strcmp(a, "-nodefaultlibs") || !strcmp(a, "-static-libgcc") || !strcmp(a, "-pthread") ||
+        !strcmp(a, "-Bstatic") || !strcmp(a, "-rdynamic")) continue;
+    if (!strncmp(a, "-l", 2)) {
+      const char *lib = a[2] ? a + 2 : NULL;
+      int k, found = 0;
+      if (!lib) { quiet = true; ret = -1; goto done; }
+      for (k = 0; k < libdirs.n && !found; k++) {
+        const char *p = xfmt("%s/lib%s.a", (char *)libdirs.d[k], lib);
+        size_t n;
+        unsigned char *b = file_exists(p) ? slurp(p, &n) : NULL;
+        if (b) { in[nin].name = xstrdup(p); in[nin].data = b; in[nin].len = n; nin++; found = 1; }
+      }
+      if (!found && (!strcmp(lib, "m") || !strcmp(lib, "c") || !strcmp(lib, "pthread") || !strcmp(lib, "dl") || !strcmp(lib, "rt") || !strcmp(lib, "gcc"))) continue;
+      if (!found) { ret = -1; goto done; }
+      continue;
+    }
+    if (a[0] == '-') { ret = -1; goto done; } /* -shared, -Wl,..., -z, ...: needs the system linker */
+    if (ends_with(a, ".so") || ends_with(a, ".dll") || ends_with(a, ".dylib") || ends_with(a, ".lib")) { ret = -1; goto done; }
+    {
+      size_t n;
+      unsigned char *b = slurp(a, &n);
+      if (!b) { fprintf(stderr, "rcc: error: cannot read '%s'\n", a); ret = 1; goto done; }
+      in[nin].name = a; in[nin].data = b; in[nin].len = n; nin++;
+    }
+  }
+  if (g_rcc_libc && !g_nostdlib) {
+    int k;
+    for (k = 0; k < libdirs.n; k++) {
+      const char *p = xfmt("%s/libc.a", (char *)libdirs.d[k]);
+      size_t n;
+      unsigned char *b = file_exists(p) ? slurp(p, &n) : NULL;
+      if (b) { in[nin].name = xstrdup(p); in[nin].data = b; in[nin].len = n; nin++; break; }
+    }
+  }
+  if (rch_link_inputs(in, (size_t)nin, &merged, err, sizeof err) != RCH_OK || !merged) {
+    if (!g_rcc_libc) { snprintf(g_link_err, sizeof g_link_err, "%s", err[0] ? err : "built-in linker failed"); ret = -1; goto done; }
+    if (!quiet) fprintf(stderr, "rcc: link error: %s\n", err[0] ? err : "built-in linker failed");
+    ret = 1; goto done;
+  }
+  f = fopen(outpath, "wb");
+  if (!f) { fprintf(stderr, "rcc: error: cannot write '%s'\n", outpath); goto done; }
+  err[0] = 0;
+  if (rch_obj_write_exe(merged, RCH_EXE_ELF, NULL, write_cb, f, err, sizeof err) != RCH_OK) {
+    fclose(f); remove(outpath);
+    if (!g_rcc_libc) { snprintf(g_link_err, sizeof g_link_err, "%s", err[0] ? err : "built-in linker failed"); ret = -1; goto done; }
+    if (!quiet) fprintf(stderr, "rcc: link error: %s\n", err[0] ? err : "built-in linker failed");
+    ret = 1; goto done;
+  }
+  fclose(f);
+#ifndef _WIN32
+  chmod(outpath, 0755);
+#endif
+  ret = 0;
+done:
+  if (merged) rch_obj_free(merged);
+  return ret;
+}
+
 /* link through the system C compiler: write an object and let cc finish the job */
 static int system_link(rch_obj *obj, const char *o, Vec *ldflags) {
   const char *tmpo = xfmt("%s.rcc.o", o);
@@ -378,6 +483,7 @@ static int rcc_main_impl(int argc, char **argv) {
   bool nostdinc = false;
   int lang = 0, n_linkobjs = 0;
   Vec asm_inputs = {0};
+  bool no_auto_libc = false;
   (void)libdirs; (void)libs; (void)objs;
 
   for (i = 1; i < argc; i++) {
@@ -405,7 +511,8 @@ static int rcc_main_impl(int argc, char **argv) {
     if (!strncmp(a, "-U", 2)) { VPUSH(defs, xfmt("U%s", a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : ""))); continue; }
     if (!strcmp(a, "-include") && i + 1 < argc) { VPUSH(forced, argv[++i]); continue; }
     if (!strcmp(a, "-nostdlibinc")) { nosysinc = true; continue; }
-    if (!strcmp(a, "-nostdlibinc")) { nosysinc = true; continue; }
+    if (!strcmp(a, "-frcc-libc")) { g_rcc_libc = true; continue; }
+    if (!strcmp(a, "-fno-rcc-libc")) { g_rcc_libc = false; no_auto_libc = true; continue; }
     if (!strcmp(a, "-nostdinc")) { nostdinc = true; continue; }
     if (!strcmp(a, "-g") || !strcmp(a, "-g1") || !strcmp(a, "-g2") || !strcmp(a, "-g3") || !strcmp(a, "-ggdb")) { opt_debug = true; continue; }
     if (!strcmp(a, "-g0")) { opt_debug = false; continue; }
@@ -444,6 +551,7 @@ static int rcc_main_impl(int argc, char **argv) {
     }
     if (!strcmp(a, "-m32") || !strcmp(a, "-mx32") || !strcmp(a, "-m16")) fatal("option '%s': 32-bit and 16-bit code generation is not supported", a);
     if (!strcmp(a, "-pthread")) { VPUSH(defs, "D_REENTRANT"); VPUSH(ldflags, a); continue; }
+    if (!strcmp(a, "-nostdlib") || !strcmp(a, "-nodefaultlibs")) g_nostdlib = true;
     if (!strcmp(a, "-static") || !strcmp(a, "-shared") || !strcmp(a, "-static-pie") || !strcmp(a, "-pie") || !strcmp(a, "-no-pie") ||
         !strcmp(a, "-rdynamic") || !strcmp(a, "-nostdlib") || !strcmp(a, "-nostartfiles") || !strcmp(a, "-nodefaultlibs") ||
         !strcmp(a, "-s") || !strcmp(a, "-static-libgcc") || !strcmp(a, "-Bstatic") || !strcmp(a, "-Bdynamic") || !strcmp(a, "-symbolic") ||
@@ -469,6 +577,11 @@ static int rcc_main_impl(int argc, char **argv) {
     if (lang == 2 || ends_with(a, ".s") || ends_with(a, ".S") || ends_with(a, ".sx") || ends_with(a, ".asm")) { VPUSH(asm_inputs, a); continue; }
     VPUSH(inputs, a);
   }
+  g_exedir = exe_dir(argv[0]);
+  g_libdir_hint = xfmt("%s/../lib", g_exedir);
+  set_target(target ? target : host_target());
+  if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && tgt.arch == ARCH_X64 && !file_exists("/usr/include/stdio.h") &&
+      (file_exists(xfmt("%s/libc.a", g_exedir)) || file_exists(xfmt("%s/libc.a", g_libdir_hint)))) g_rcc_libc = true;
   if (asm_inputs.n) {
     int ak;
     for (ak = 0; ak < asm_inputs.n; ak++) {
@@ -485,7 +598,12 @@ static int rcc_main_impl(int argc, char **argv) {
   if (!inputs.n && ldflags.n && !c_only) {
     /* only objects/libraries: hand the link to the system toolchain */
     int has_obj = n_linkobjs > 0;
-    if (has_obj) return system_link(NULL, out ? out : "a.out", &ldflags) ? 1 : 0;
+    if (has_obj) {
+      int br = builtin_link(NULL, out ? out : "a.out", &ldflags, false);
+      if (br >= 0) return br;
+      if (system_link(NULL, out ? out : "a.out", &ldflags)) { if (g_link_err[0]) fprintf(stderr, "rcc: link error: %s\n", g_link_err); return 1; }
+      return 0;
+    }
   }
   if (!inputs.n) { usage(); return 1; }
   if (c_only && inputs.n > 1) {
@@ -517,6 +635,13 @@ static int rcc_main_impl(int argc, char **argv) {
   /* include directories */
   for (i = 0; i < ipaths.n; i++) pp_add_include(ipaths.d[i], 0);
   for (i = 0; i < spaths.n; i++) pp_add_include(spaths.d[i], 1);
+  g_libdir_hint = xfmt("%s/../lib", exe_dir(argv[0]));
+  if (!no_auto_libc && !g_rcc_libc && tgt.os == OS_LINUX && tgt.arch == ARCH_X64 && !file_exists("/usr/include/stdio.h") &&
+      (file_exists(xfmt("%s/libc.a", exe_dir(argv[0]))) || file_exists(xfmt("%s/libc.a", g_libdir_hint)))) g_rcc_libc = true;
+  if (g_rcc_libc) {
+    if (tgt.os != OS_LINUX || tgt.arch != ARCH_X64) { fprintf(stderr, "rcc: warning: the built-in libc exists for x86_64 Linux only; ignoring -frcc-libc\n"); g_rcc_libc = false; }
+    else nosysinc = true;
+  }
   if (!nostdinc) {
 #ifdef RCC_INCDIR
     incdir = RCC_INCDIR;
@@ -532,6 +657,7 @@ static int rcc_main_impl(int argc, char **argv) {
     if (!nosysinc) add_system_includes();
     if (incdir && is_dir(incdir)) pp_add_include(xfmt("%s/fallback", incdir), 1); /* declarations for hosts without a C library */
   }
+  g_exedir = exe_dir(argv[0]);
   pp_prelude = prelude_src;
   if (dep_opt.on && c_only && out) { g_dep_base = out; g_dep_target = out; }
 
@@ -634,7 +760,11 @@ static int rcc_main_impl(int argc, char **argv) {
         FILE *f;
         struct { char *buf; size_t len, cap; } mem = {0};
         (void)mem;
-        if (ldflags.n) return system_link(obj, o, &ldflags);
+        if (ldflags.n || g_rcc_libc) {
+          int br = builtin_link(obj, o, &ldflags, false);
+          if (br >= 0) return br;
+          { int sr = system_link(obj, o, &ldflags); if (sr && g_link_err[0]) fprintf(stderr, "rcc: link error: %s\n", g_link_err); return sr; }
+        }
         f = fopen(o, "wb");
         if (!f) fatal("cannot write '%s'", o);
         st = rch_obj_write_exe(obj, fmt, NULL, write_cb, f, err, sizeof err);
