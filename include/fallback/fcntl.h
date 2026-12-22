@@ -1,5 +1,16 @@
 #ifndef _RCC_FCNTL_H
 #define _RCC_FCNTL_H
+#ifdef _WIN32
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
+#define O_APPEND 8
+#define O_CREAT 0x100
+#define O_TRUNC 0x200
+#define O_EXCL 0x400
+#define O_BINARY 0x8000
+#define O_TEXT 0x4000
+#else
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -9,6 +20,7 @@
 #define O_APPEND 02000
 #define O_NONBLOCK 04000
 #define O_CLOEXEC 02000000
+#endif
 int open(const char *, int, ...);
 int fcntl(int, int, ...);
 #define F_DUPFD 0

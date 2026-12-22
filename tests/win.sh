@@ -11,7 +11,7 @@ bad=0; n=0
 for src in tests/c/*.c; do
   name=$(basename $src .c)
   case $name in algo|basic1|va) continue;; esac  # these print 64-bit longs: LLP64 differs from the LP64 reference
-  grep -q "sys/\|pthread\|<locale\|<wchar\|<threads\|<fenv\|long double\|csqrt\|signal.h\|asm\|__attribute__((alias\|weak\|cleanup\|constructor\|unistd\|setjmp\|%zu\|%zd\|%p\|%a\|time.h\|__int128" $src && continue
+  grep -q "sys/\|pthread\|<locale\|<wchar\|<threads\|<fenv\|long double\|csqrt\|signal.h\|asm\|__attribute__((alias\|weak\|cleanup\|constructor\|%zu\|%zd\|%p\|%a\|time.h\|__int128" $src && continue
   $CC -w -o $T/ref $src -lm 2>/dev/null || continue
   $T/ref > $T/ref.out 2>/dev/null; ref_rc=$?
   n=$((n+1))
