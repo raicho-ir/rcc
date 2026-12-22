@@ -29,14 +29,14 @@ Tests: `make check` (differential tests against the system C compiler, cross tar
 Supported: C99 `_Complex`, `__int128`, GNU `__attribute__` (constructor, destructor, cleanup, alias, visibility, packed, aligned, weak, section), `#pragma pack`, x86_64 extended inline assembly (built-in assembler, no external tools; AT&T syntax, integer instructions, local labels, no symbol references), K&R definitions, `#line`, `_Pragma` (ignored), weak references, struct `va_arg` on SysV, computed goto.
 
 `.s` / `.S` input files on x86_64 are assembled by the same built-in assembler (sections, symbols, relocations, TLS, `.S` goes through the rcc preprocessor); other targets still use the system `cc`.
-Not yet: true 80-bit `long double` (it is `double`).
+`long double` is 16 bytes in memory (x87 extended on x86-64, binary128 on AArch64 and RISC-V Linux) but is computed as `double`; passing it to or returning it from functions does not follow the platform ABI yet.
 
 ## Built-in linker and C library (no system toolchain)
 
 * The built-in linker (Raicho `rch_link_inputs`) reads ELF64 relocatable objects and `ar` archives (members are pulled in on demand, `.init_array`/`.fini_array` are gathered) and writes a static executable. It is used for Linux targets whenever the command line only contains objects, archives and `-l`/`-L` flags it understands (`-static`, `-nostdlib`, `-s`, `-pthread` are accepted); `-shared`, `-Wl,...` and shared libraries still go to the system `cc`.
 * `libc/` is a C library written for rcc (x86_64 Linux, raw system calls): string, stdlib, malloc, stdio, printf/scanf, libm, time, unistd, signal, setjmp, `__int128`/complex support routines. `make` builds it as `build/libc.a` (next to `rcc`).
 * `-frcc-libc` selects it: the system headers are not searched (the headers in `include/fallback` are used) and `libc.a` is linked in. It is enabled automatically when the host has no `/usr/include/stdio.h` and a `libc.a` sits next to `rcc`. `-fno-rcc-libc` turns that off.
-* With that, `rcc hello.c -o hello` needs no compiler, assembler, linker or C library on the machine. Limits: Linux on x86_64, aarch64 and riscv64 (`libc-aarch64.a`, `libc-riscv64.a`; their start-up code is encoded by `tools/mkcrt`), Windows through msvcrt; `localtime` is UTC; no threads, sockets, `long double` or wide characters.
+* With that, `rcc hello.c -o hello` needs no compiler, assembler, linker or C library on the machine. Limits: Linux on x86_64, aarch64 and riscv64 (`libc-aarch64.a`, `libc-riscv64.a`; their start-up code is encoded by `tools/mkcrt`), Windows through msvcrt; `localtime` is UTC; sockets, stat, directories, mmap and sigaction are available on Linux; no threads, no wide characters, `long double` is computed as `double`.
 
 ### Windows (x86_64) without a system toolchain
 
