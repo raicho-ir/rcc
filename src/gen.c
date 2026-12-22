@@ -232,12 +232,63 @@ static rch_val gen_then(rch_val first, Type *fty, Node *second, rch_val *second_
   }
 }
 
+
+/* long double in memory (16 bytes): x87 extended on x86-64, IEEE binary128 elsewhere; values are held as double */
+static bool ld_mem(Type *t) { t = unqual(t); return t->k == TY_LDOUBLE && t->size == 16; }
+static rch_val u64c(uint64_t v) { return iconst(RCH_I64, (int64_t)v); }
+static rch_val sel64(rch_val c, rch_val x, rch_val y) { return rch_select(B, RCH_I64, c, x, y); }
+static void ld_store(rch_val addr, rch_val v) {
+  rch_val bits = rch_conv(B, RCH_OP_BITCAST, RCH_I64, v);
+  rch_val s = rch_lshr(B, RCH_I64, bits, iconst(RCH_I64, 63));
+  rch_val e = rch_and(B, RCH_I64, rch_lshr(B, RCH_I64, bits, iconst(RCH_I64, 52)), iconst(RCH_I64, 0x7ff));
+  rch_val f = rch_and(B, RCH_I64, bits, u64c(0xfffffffffffffULL));
+  rch_val zero = iconst(RCH_I64, 0);
+  rch_val isz = rch_eq(B, RCH_I64, e, zero), isi = rch_eq(B, RCH_I64, e, iconst(RCH_I64, 0x7ff));
+  rch_val e15 = sel64(isi, iconst(RCH_I64, 0x7fff), sel64(isz, zero, rch_add(B, RCH_I64, e, iconst(RCH_I64, 16383 - 1023))));
+  rch_val f2 = sel64(isz, zero, f);
+  if (tgt.arch == ARCH_X64) {
+    rch_val mant = sel64(isz, zero, rch_or(B, RCH_I64, u64c(1ULL << 63), rch_shl(B, RCH_I64, f, iconst(RCH_I64, 11))));
+    rch_store(B, RCH_I64, addr, mant, 3);
+    rch_store(B, RCH_I64, ptr_off(addr, 8), rch_or(B, RCH_I64, rch_shl(B, RCH_I64, s, iconst(RCH_I64, 15)), e15), 3);
+  } else {
+    rch_val hi = rch_or(B, RCH_I64, rch_shl(B, RCH_I64, s, iconst(RCH_I64, 63)),
+                  rch_or(B, RCH_I64, rch_shl(B, RCH_I64, e15, iconst(RCH_I64, 48)), rch_lshr(B, RCH_I64, f2, iconst(RCH_I64, 4))));
+    rch_store(B, RCH_I64, addr, rch_shl(B, RCH_I64, f2, iconst(RCH_I64, 60)), 3);
+    rch_store(B, RCH_I64, ptr_off(addr, 8), hi, 3);
+  }
+}
+static rch_val ld_load(rch_val addr) {
+  rch_val lo = rch_load(B, RCH_I64, addr, 3), hi = rch_load(B, RCH_I64, ptr_off(addr, 8), 3);
+  rch_val s, e15, f52, rnd, zero = iconst(RCH_I64, 0), t, normal, isinf, e, comb;
+  if (tgt.arch == ARCH_X64) {
+    s = rch_and(B, RCH_I64, rch_lshr(B, RCH_I64, hi, iconst(RCH_I64, 15)), iconst(RCH_I64, 1));
+    e15 = rch_and(B, RCH_I64, hi, iconst(RCH_I64, 0x7fff));
+    f52 = rch_and(B, RCH_I64, rch_lshr(B, RCH_I64, lo, iconst(RCH_I64, 11)), u64c(0xfffffffffffffULL));
+    rnd = rch_and(B, RCH_I64, rch_lshr(B, RCH_I64, lo, iconst(RCH_I64, 10)), iconst(RCH_I64, 1));
+  } else {
+    s = rch_lshr(B, RCH_I64, hi, iconst(RCH_I64, 63));
+    e15 = rch_and(B, RCH_I64, rch_lshr(B, RCH_I64, hi, iconst(RCH_I64, 48)), iconst(RCH_I64, 0x7fff));
+    f52 = rch_or(B, RCH_I64, rch_shl(B, RCH_I64, rch_and(B, RCH_I64, hi, u64c(0xffffffffffffULL)), iconst(RCH_I64, 4)), rch_lshr(B, RCH_I64, lo, iconst(RCH_I64, 60)));
+    rnd = rch_and(B, RCH_I64, rch_lshr(B, RCH_I64, lo, iconst(RCH_I64, 59)), iconst(RCH_I64, 1));
+  }
+  t = rch_sub(B, RCH_I64, e15, iconst(RCH_I64, 16383 - 1023));
+  isinf = rch_or(B, RCH_I8, rch_eq(B, RCH_I64, e15, iconst(RCH_I64, 0x7fff)), rch_sle(B, RCH_I64, iconst(RCH_I64, 0x7ff), t));
+  normal = rch_and(B, RCH_I8, rch_slt(B, RCH_I64, zero, t), rch_xor(B, RCH_I8, isinf, iconst(RCH_I8, 1)));
+  e = sel64(isinf, iconst(RCH_I64, 0x7ff), sel64(normal, t, zero));
+  /* infinity keeps a zero fraction unless the source was a NaN */
+  f52 = sel64(rch_eq(B, RCH_I64, e15, iconst(RCH_I64, 0x7fff)), f52, sel64(normal, f52, zero));
+  rnd = sel64(normal, rnd, zero);
+  comb = rch_add(B, RCH_I64, rch_or(B, RCH_I64, rch_shl(B, RCH_I64, e, iconst(RCH_I64, 52)), f52), rnd);
+  return rch_conv(B, RCH_OP_BITCAST, RCH_F64, rch_or(B, RCH_I64, rch_shl(B, RCH_I64, s, iconst(RCH_I64, 63)), comb));
+}
 static rch_val load_from(rch_val addr, Type *ty) {
   Type *t = unqual(ty);
   if (is_agg_or_arr(t)) return addr;
+  if (ld_mem(t)) return ld_load(addr);
   return rch_load(B, rtype(t), addr, ca(rtype(t), algn(t)));
 }
 static void store_to(rch_val addr, Type *ty, rch_val v) {
+  if (ld_mem(ty)) { ld_store(addr, v); return; }
   rch_store(B, rtype(ty), addr, v, ca(rtype(ty), algn(ty)));
 }
 
@@ -1064,7 +1115,7 @@ static void gen_function(Obj *fo) {
       } else {
         rch_val a = rch_block_arg(entry, ai++);
         rch_type t = rtype(vt);
-        rch_store(B, t, rch_slotaddr(B, slot_of(v)), a, ca(t, algn(v->ty)));
+        store_to(rch_slotaddr(B, slot_of(v)), v->ty, a);
         if (v->name) rch_value_set_name(f, a, v->name);
       }
     }

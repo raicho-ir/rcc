@@ -33,8 +33,11 @@ void types_init(void) {
   ty_ullong = mk(TY_LLONG, 8, true);
   ty_float = mk(TY_FLOAT, 4, false);
   ty_double = mk(TY_DOUBLE, 8, false);
-  ty_ldouble = mk(TY_LDOUBLE, 8, false); /* long double is IEEE double here */
+  /* long double: 16-byte x87 extended (x86-64) or binary128 (AArch64/RISC-V) in memory, evaluated as double;
+     plain double on Windows and macOS targets */
+  ty_ldouble = mk(TY_LDOUBLE, 8, false);
   ty_ldouble->align = 8;
+  if (tgt.os != OS_WINDOWS && tgt.os != OS_MACOS) { ty_ldouble->size = 16; ty_ldouble->align = 16; }
 }
 
 Type *unqual(Type *t) { return t->origin ? t->origin : t; }

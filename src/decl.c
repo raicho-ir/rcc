@@ -1213,6 +1213,15 @@ static void write_gvar(Obj *var, Initializer *in, Type *ty, int off, uint8_t *bu
   if (is_flonum(t)) {
     double d = const_double(in->expr);
     if (t->k == TY_FLOAT) { float f = (float)d; uint32_t u; memcpy(&u, &f, 4); put_bytes(buf, off, u, 4); }
+    else if (t->k == TY_LDOUBLE && t->size == 16) {
+      uint64_t u, s, e, f, lo, hi, e15;
+      memcpy(&u, &d, 8); s = u >> 63; e = (u >> 52) & 0x7ff; f = u & 0xfffffffffffffULL;
+      e15 = e == 0x7ff ? 0x7fff : e == 0 ? 0 : e + 16383 - 1023;
+      if (e == 0) f = 0;
+      if (tgt.arch == ARCH_X64) { lo = e ? (1ULL << 63) | (f << 11) : 0; hi = (s << 15) | e15; }
+      else { lo = f << 60; hi = (s << 63) | (e15 << 48) | (f >> 4); }
+      put_bytes(buf, off, lo, 8); put_bytes(buf, off + 8, hi, 8);
+    }
     else { uint64_t u; memcpy(&u, &d, 8); put_bytes(buf, off, u, 8); }
     return;
   }
