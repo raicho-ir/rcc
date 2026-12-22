@@ -41,3 +41,7 @@ Not yet: true 80-bit `long double` (it is `double`).
 ### Windows (x86_64) without a system toolchain
 
 `rcc -target x86_64-windows prog.c -o prog.exe` links with the built-in linker (COFF objects are read, `.pdata` is kept) and needs only `build/crt_win.o` next to `rcc`. The C runtime is imported from `msvcrt.dll` (C99 math and conversion functions from `ucrtbase.dll`); undefined symbols that are not C library names are imported from `kernel32.dll`, and `"lib.dll!name"` imports any other DLL function. Wine runs the test programs (`tests/win.sh`); real Windows has not been tried. Note `snprintf` maps to `_snprintf`, and `long` is 32 bits as on every Windows ABI.
+
+### Shared libraries (`-shared`)
+
+On Linux targets (x86_64, aarch64, riscv64) `rcc -shared lib.c -o lib.so` writes the ELF shared object itself (Raicho `rch_obj_write_so`): dynamic symbol table with a SysV hash, RELATIVE and symbol relocations, GOT slots and call stubs for imported functions, `DT_INIT_ARRAY`/`DT_FINI_ARRAY`, section headers (so GNU ld can link against it). Undefined symbols are resolved by the dynamic linker at load time, so the built-in libc is not linked into a shared library. Not supported there: thread-local storage and 32-bit absolute relocations; `-Wl,...` options (e.g. `-soname`) hand the link to the system `cc`.

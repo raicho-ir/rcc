@@ -371,6 +371,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   rch_obj *merged = NULL;
   FILE *f;
   struct memb { char *buf; size_t len; } mb = {0};
+  bool shared = false;
   if (tgt.os != OS_LINUX && !(tgt.os == OS_WINDOWS && tgt.arch == ARCH_X64)) return -1;
   if (tgt.os == OS_LINUX) { const char *e = tgt.arch == ARCH_X64 ? "x86_64" : tgt.arch == ARCH_A64 ? "aarch64" : "riscv64"; (void)e; }
   in = xmalloc(sizeof *in * (size_t)(ldflags->n + 8));
@@ -389,6 +390,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   for (i = 0; i < ldflags->n; i++) {
     const char *a = ldflags->d[i];
     if (!strncmp(a, "-L", 2)) continue;
+    if (!strcmp(a, "-shared")) { if (tgt.os != OS_LINUX) { ret = -1; goto done; } shared = true; continue; }
     if (!strcmp(a, "-static") || !strcmp(a, "-no-pie") || !strcmp(a, "-pie") || !strcmp(a, "-s") || !strcmp(a, "-nostdlib") ||
         !strcmp(a, "-nostartfiles") || !strcmp(a, "-nodefaultlibs") || !strcmp(a, "-static-libgcc") || !strcmp(a, "-pthread") ||
         !strcmp(a, "-Bstatic") || !strcmp(a, "-rdynamic")) continue;
@@ -416,7 +418,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
       in[nin].name = a; in[nin].data = b; in[nin].len = n; nin++;
     }
   }
-  if (g_rcc_libc && !g_nostdlib) {
+  if (g_rcc_libc && !g_nostdlib && !shared) {
     int k;
     for (k = 0; k < libdirs.n; k++) {
       const char *p = xfmt(tgt.os == OS_WINDOWS ? "%s/crt_win.o" : tgt.arch == ARCH_A64 ? "%s/libc-aarch64.a" : tgt.arch == ARCH_RV64 ? "%s/libc-riscv64.a" : "%s/libc.a", (char *)libdirs.d[k]);
@@ -433,7 +435,7 @@ static int builtin_link(rch_obj *obj, const char *outpath, Vec *ldflags, bool qu
   f = fopen(outpath, "wb");
   if (!f) { fprintf(stderr, "rcc: error: cannot write '%s'\n", outpath); goto done; }
   err[0] = 0;
-  if (rch_obj_write_exe(merged, tgt.os == OS_WINDOWS ? RCH_EXE_PE : RCH_EXE_ELF, NULL, write_cb, f, err, sizeof err) != RCH_OK) {
+  if ((shared ? rch_obj_write_so(merged, NULL, write_cb, f, err, sizeof err) : rch_obj_write_exe(merged, tgt.os == OS_WINDOWS ? RCH_EXE_PE : RCH_EXE_ELF, NULL, write_cb, f, err, sizeof err)) != RCH_OK) {
     fclose(f); remove(outpath);
     if (!g_rcc_libc) { snprintf(g_link_err, sizeof g_link_err, "%s", err[0] ? err : "built-in linker failed"); ret = -1; goto done; }
     if (!quiet) fprintf(stderr, "rcc: link error: %s\n", err[0] ? err : "built-in linker failed");
