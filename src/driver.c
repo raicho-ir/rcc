@@ -21,7 +21,7 @@ static int opt_char_signed = -1;
 /* dependency file generation (-MD/-MMD/-MF/-MT/-MP) */
 static struct { bool on, sys_ok, phony; const char *file, *target; } dep_opt = {false, true, false, NULL, NULL};
 
-static const char *VERSION = "rcc 0.1.0 (Raicho C compiler)";
+static const char *VERSION = "rcc 0.2.0 (Raicho C compiler)";
 
 static void usage(void) {
   fputs("usage: rcc [options] file...\n"

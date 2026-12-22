@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux x86-64 (build, full check, package)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: Install toolchains for the tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            wine64 qemu-user
+      - name: Build and test
+        run: |
+          make -j"$(nproc)"
+          make check
+      - name: Package
+        run: |
+          set -e
+          name="rcc-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/${name}/bin" "dist/${name}/lib"
+          cp build/rcc build/libc.a build/libc-aarch64.a build/libc-riscv64.a build/crt_win.o "dist/${name}/bin/"
+          cp build/librcc.a build/libraicho.a "dist/${name}/lib/"
+          cp -r include "dist/${name}/"
+          cp README.md "dist/${name}/"
+          cp third_party/raicho/LICENSE* "dist/${name}/" || true
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz
+
+  publish:
+    needs: [linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and source archive
+        run: |
+          git archive --format=zip --prefix="rcc-${GITHUB_REF_NAME}/" -o "dist/rcc-${GITHUB_REF_NAME}-source.zip" HEAD
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+            --title "${GITHUB_REF_NAME}" --generate-notes
