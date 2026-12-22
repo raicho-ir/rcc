@@ -213,6 +213,50 @@ static rch_val gen_vaarg(Node *n) {
       return rch_block_arg(join, 0);
     }
   }
+  if (is_aggregate(t) && va_mode() == VA_A64L && t->size > 0) {
+    /* AAPCS64: HFA in consecutive vector slots, <=16 bytes in general registers, larger by pointer */
+    AggAbi ab = agg_abi(t);
+    bool big = t->size > 16, hfa = !big && (ab.t[0] == RCH_F32 || ab.t[0] == RCH_F64);
+    int i, nreg = big ? 1 : (hfa ? ab.n : (t->size + 7) / 8);
+    int offs_at = hfa ? 28 : 24, top_at = hfa ? 16 : 8, step = hfa ? 16 : 8;
+    rch_block *regb = new_block0(), *stkb = new_block0(), *join;
+    rch_type jt = RCH_PTR;
+    rch_val offs = rch_load(B, RCH_I32, ptr_off(ap, offs_at), 2), tmp = RCH_NOVAL, r;
+    join = new_block(1, &jt);
+    if (!big) tmp = temp_agg_slot((t->size + 15) / 16 * 16);
+    /* the registers suffice when offs + step*nreg <= 0 */
+    rch_brif(B, rch_sle(B, RCH_I32, rch_add(B, RCH_I32, offs, iconst(RCH_I32, step * nreg)), iconst(RCH_I32, 0)), regb, NULL, 0, stkb, NULL, 0);
+    begin_block(regb);
+    {
+      rch_val base = rch_ptradd(B, ld64(ap, top_at), rch_conv(B, RCH_OP_SEXT, RCH_I64, offs)), res;
+      if (big) res = rch_load(B, RCH_PTR, base, 3);
+      else {
+        for (i = 0; i < nreg; i++) {
+          rch_type pt = hfa ? ab.t[i] : RCH_I64;
+          int to = hfa ? ab.off[i] : 8 * i;
+          rch_store(B, pt, ptr_off(tmp, to), rch_load(B, pt, ptr_off(base, step * i), pt == RCH_F32 ? 2 : 3), pt == RCH_F32 ? 2 : 3);
+        }
+        res = tmp;
+      }
+      rch_store(B, RCH_I32, ptr_off(ap, offs_at), rch_add(B, RCH_I32, offs, iconst(RCH_I32, step * nreg)), 2);
+      rch_br(B, join, &res, 1);
+    }
+    begin_block(stkb);
+    {
+      rch_val cur = ld64(ap, 0), res;
+      /* once the stack is used, the register offset is pinned at 0 */
+      rch_store(B, RCH_I32, ptr_off(ap, offs_at), iconst(RCH_I32, 0), 2);
+      if (t->align > 8 && !big) {
+        cur = rch_and(B, RCH_I64, rch_ptradd(B, cur, iconst(RCH_I64, 15)), iconst(RCH_I64, -16));
+      }
+      st64(ap, 0, ptr_off(cur, big ? 8 : (t->size + 7) / 8 * 8));
+      res = big ? rch_load(B, RCH_PTR, cur, 3) : cur;
+      rch_br(B, join, &res, 1);
+    }
+    begin_block(join);
+    r = rch_block_arg(join, 0);
+    return r;
+  }
   if (is_aggregate(t) && (va_mode() == VA_SYSV || va_mode() == VA_A64L)) {
     /* remaining aggregates: memory class (more than 16 bytes) */
     rch_val cur;

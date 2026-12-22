@@ -12,7 +12,7 @@ for ARCH in x86_64 aarch64 riscv64; do
   for src in tests/c/*.c; do
     name=$(basename $src .c)
     grep -q "sys/\|pthread\|<locale\|<wchar\|<threads\|<fenv\|long double\|csqrt" $src && continue
-    if [ $ARCH != x86_64 ]; then case $name in inlineasm|inlineasm2|vla|regress1) continue;; knr_vaarg_line) [ $ARCH = aarch64 ] && continue;; esac; fi  # x86-only asm; plain char is unsigned there; struct va_arg is SysV-only on aarch64
+    if [ $ARCH != x86_64 ]; then case $name in inlineasm|inlineasm2|vla|regress1) continue;; esac; fi  # x86-only asm; plain char is unsigned there
   n=$((n+1))
     $CC -w -o $T/ref $src -lm 2>/dev/null || continue
     $T/ref > $T/ref.out 2>/dev/null; ref_rc=$?
