@@ -94,3 +94,5 @@ size_t strftime(char *s, size_t max, const char *f, const struct tm *t) {
   s[n] = 0;
   return n;
 }
+struct tm *gmtime_r(const time_t *t, struct tm *r) { return conv(t, r); }
+struct tm *localtime_r(const time_t *t, struct tm *r) { return conv(t, r); }

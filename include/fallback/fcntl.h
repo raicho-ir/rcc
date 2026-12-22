@@ -10,4 +10,11 @@
 #define O_NONBLOCK 04000
 #define O_CLOEXEC 02000000
 int open(const char *, int, ...);
+int fcntl(int, int, ...);
+#define F_DUPFD 0
+#define F_GETFD 1
+#define F_SETFD 2
+#define F_GETFL 3
+#define F_SETFL 4
+#define FD_CLOEXEC 1
 #endif

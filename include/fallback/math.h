@@ -24,4 +24,5 @@ double fmod(double, double); double round(double); double trunc(double); double 
 double ldexp(double, int); double frexp(double, int *); double modf(double, double *); double fmax(double, double); double fmin(double, double);
 float sinf(float); float cosf(float); float sqrtf(float); float fabsf(float); float floorf(float); float ceilf(float); float powf(float, float);
 float expf(float); float logf(float); float fmodf(float, float);
+double nan(const char *); double exp2(double); double erf(double); double erfc(double); double lgamma(double); double tgamma(double);
 #endif

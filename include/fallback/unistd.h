@@ -21,4 +21,14 @@ char *getcwd(char *, size_t); int access(const char *, int); int dup(int); int d
 int isatty(int); int fork(void); int execve(const char *, char *const *, char *const *);
 void _exit(int) __attribute__((noreturn));
 extern char **environ;
+int getuid(void); int geteuid(void); int getgid(void); int getegid(void); int execv(const char *, char *const *); int execvp(const char *, char *const *);
+int gethostname(char *, size_t); long sysconf(int); unsigned alarm(unsigned); int waitpid(int, int *, int); int ioctl(int, unsigned long, ...);
+int getopt(int, char *const *, const char *);
+extern char *optarg; extern int optind, opterr, optopt;
+#define _SC_CLK_TCK 2
+#define _SC_OPEN_MAX 4
+#define _SC_PAGESIZE 30
+#define _SC_PAGE_SIZE 30
+#define _SC_NPROCESSORS_CONF 83
+#define _SC_NPROCESSORS_ONLN 84
 #endif

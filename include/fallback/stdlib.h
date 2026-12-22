@@ -22,4 +22,6 @@ char *getenv(const char *); int system(const char *);
 int setenv(const char *, const char *, int); int unsetenv(const char *); int putenv(char *);
 void *aligned_alloc(size_t, size_t); int posix_memalign(void **, size_t, size_t);
 int mkstemp(char *);
+long random(void); void srandom(unsigned); char *realpath(const char *, char *);
+void qsort_r(void *, size_t, size_t, int (*)(const void *, const void *, void *), void *);
 #endif

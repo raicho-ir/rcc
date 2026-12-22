@@ -42,4 +42,5 @@ size_t fread(void *, size_t, size_t, FILE *); size_t fwrite(const void *, size_t
 int fseek(FILE *, long, int); long ftell(FILE *); void rewind(FILE *); int feof(FILE *); int ferror(FILE *);
 int remove(const char *); int rename(const char *, const char *); void perror(const char *);
 FILE *tmpfile(void); void setbuf(FILE *, char *); int setvbuf(FILE *, char *, int, size_t); void clearerr(FILE *);
+long getline(char **, size_t *, FILE *); long getdelim(char **, size_t *, int, FILE *); int dprintf(int, const char *, ...);
 #endif

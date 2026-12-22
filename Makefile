@@ -47,7 +47,7 @@ $(B)/rcc: $(OBJ) $(LIB)
 	$(CC) $(OBJ) $(LIB) -lm -o $@
 
 # the built-in C library (x86_64 Linux), compiled by rcc itself and archived by tools/mkar
-LIBC_SRC := unix string ctype malloc stdlib stdio printf scanf math time libgcc
+LIBC_SRC := unix string ctype malloc stdlib stdio printf scanf math time libgcc extra sys
 LIBC_OBJ := $(patsubst %,$(B)/libc/%.o,$(LIBC_SRC)) $(B)/libc/crt.o
 $(B)/crt_win.o: libc/crt_win.c $(B)/rcc
 	$(B)/rcc -target x86_64-windows -nostdlibinc -c $< -o $@

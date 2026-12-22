@@ -24,4 +24,6 @@
 #define PRIdPTR PRId64
 #define PRIuPTR PRIu64
 #define PRIxPTR PRIx64
+#include <stdint.h>
+intmax_t imaxabs(intmax_t); intmax_t strtoimax(const char *, char **, int); uintmax_t strtoumax(const char *, char **, int);
 #endif

@@ -27,4 +27,6 @@ size_t strnlen(const char *, size_t);
 char *strndup(const char *, size_t); char *strtok_r(char *, const char *, char **); size_t strxfrm(char *, const char *, size_t);
 int strcasecmp(const char *, const char *); int strncasecmp(const char *, const char *, size_t); void *memccpy(void *, const void *, int, size_t); char *stpcpy(char *, const char *);
 char *strsep(char **, const char *); size_t strlcpy(char *, const char *, size_t); size_t strlcat(char *, const char *, size_t); void *memrchr(const void *, int, size_t);
+void *memmem(const void *, size_t, const void *, size_t); char *strcasestr(const char *, const char *); char *stpncpy(char *, const char *, size_t);
+int strerror_r(int, char *, size_t); char *strsignal(int);
 #endif

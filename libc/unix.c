@@ -16,6 +16,7 @@ long __set_errno(long r) {
 }
 
 char **environ;
+const char *__progname = "a.out";
 int main(int, char **, char **);
 
 extern void (*__init_array_start[])(void), (*__init_array_end[])(void);
@@ -24,6 +25,7 @@ void __libc_start(long argc, char **argv) {
   void (**fp)(void);
   extern void __stdio_init(void);
   environ = argv + argc + 1;
+  if (argc > 0 && argv[0]) { const char *sl = strrchr(argv[0], '/'); __progname = sl ? sl + 1 : argv[0]; }
   __stdio_init();
   for (fp = __init_array_start; fp < __init_array_end; fp++) if (*fp) (*fp)();
   exit(main((int)argc, argv, environ));
