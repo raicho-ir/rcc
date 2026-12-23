@@ -11,8 +11,8 @@ for ARCH in x86_64 aarch64 riscv64; do
   if [ $ARCH != x86_64 ]; then command -v qemu-$ARCH >/dev/null 2>&1 || { echo "libc tests: $ARCH skipped (no qemu)"; continue; }; RUN=qemu-$ARCH; fi
   for src in tests/c/*.c; do
     name=$(basename $src .c)
-    grep -q "pthread\|<locale\|<wchar\|<threads\|<fenv\|long double\|csqrt" $src && continue
-    if [ $ARCH != x86_64 ]; then case $name in inlineasm|inlineasm2|vla|regress1) continue;; esac; fi  # x86-only asm; plain char is unsigned there
+    grep -q "pthread\|<locale\|<wchar\|<threads\|<fenv\|csqrt" $src && continue
+    if [ $ARCH != x86_64 ]; then case $name in inlineasm|inlineasm2|vla|regress1|longdouble) continue;; esac; fi  # x86-only asm; plain char is unsigned there
   n=$((n+1))
     $CC -w -o $T/ref $src -lm 2>/dev/null || continue
     $T/ref > $T/ref.out 2>/dev/null; ref_rc=$?

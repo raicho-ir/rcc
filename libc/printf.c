@@ -168,7 +168,7 @@ static void fmt_float(sink *s, double v, char conv, int prec, int fl, int width)
 
 static int do_printf(sink *s, const char *f, va_list ap) {
   for (; *f; f++) {
-    int fl = 0, width = 0, prec = -1, lenmod = 0;
+    int fl = 0, width = 0, prec = -1, lenmod = 0, isld = 0;
     char c;
     if (*f != '%') { const char *p = f; while (f[1] && f[1] != '%') f++; out(s, p, (size_t)(f - p + 1)); continue; }
     f++;
@@ -187,7 +187,8 @@ static int do_printf(sink *s, const char *f, va_list ap) {
       if (*f == 'l') lenmod = lenmod == 1 ? 2 : 1;
       else if (*f == 'h') lenmod = lenmod == -1 ? -2 : -1;
       else if (*f == 'z' || *f == 't' || *f == 'j') lenmod = 2;
-      else if (*f == 'L' || *f == 'q') lenmod = 2;
+      else if (*f == 'L') { lenmod = 2; isld = 1; }
+      else if (*f == 'q') lenmod = 2;
       else break;
     }
     c = *f;
@@ -242,10 +243,10 @@ static int do_printf(sink *s, const char *f, va_list ap) {
         break;
       }
       case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
-        fmt_float(s, va_arg(ap, double), c, prec, fl, width);
+        fmt_float(s, isld ? (double)va_arg(ap, long double) : va_arg(ap, double), c, prec, fl, width);
         break;
       case 'a': case 'A': { /* hexadecimal float */
-        double v = va_arg(ap, double);
+        double v = isld ? (double)va_arg(ap, long double) : va_arg(ap, double);
         uint64_t b; char buf[40]; int n = 0, ex, i; uint64_t m;
         memcpy(&b, &v, 8);
         if (b >> 63) buf[n++] = '-';

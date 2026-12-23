@@ -24,4 +24,5 @@ void *aligned_alloc(size_t, size_t); int posix_memalign(void **, size_t, size_t)
 int mkstemp(char *);
 long random(void); void srandom(unsigned); char *realpath(const char *, char *);
 void qsort_r(void *, size_t, size_t, int (*)(const void *, const void *, void *), void *);
+long double strtold(const char *, char **);
 #endif

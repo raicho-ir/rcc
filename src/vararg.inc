@@ -159,10 +159,11 @@ static rch_val gen_vaarg_addr(rch_val ap, Type *t) {
   {
     /* pointer-style va_list (Win64, Apple, RISC-V) and memory-passed values: consecutive 8-byte slots */
     int sz = t->size > 0 ? t->size : 8;
+    if (t->k == TY_LDOUBLE) sz = 8; /* travels as a double outside the x86-64 System V convention */
     rch_val cur = ld64(ap, 0), a = cur;
     if (mode == VA_WIN && is_aggregate(t) && !(sz == 1 || sz == 2 || sz == 4 || sz == 8)) { a = ld64(cur, 0); sz = 8; }
     else if (is_aggregate(t) && sz > 16 && mode != VA_WIN && mode != VA_SYSV && mode != VA_A64L) { a = ld64(cur, 0); sz = 8; }
-    else if (t->align > 8 && mode == VA_RV) {
+    else if (t->align > 8 && mode == VA_RV && t->k != TY_LDOUBLE) {
       cur = rch_ptradd(B, cur, iconst(RCH_I64, 8)); /* align to 16 (approximation: slot parity is not tracked) */
       a = cur;
     }
@@ -247,7 +248,7 @@ static rch_val gen_vaarg(Node *n) {
       /* once the stack is used, the register offset is pinned at 0 */
       rch_store(B, RCH_I32, ptr_off(ap, offs_at), iconst(RCH_I32, 0), 2);
       if (t->align > 8 && !big) {
-        cur = rch_and(B, RCH_I64, rch_ptradd(B, cur, iconst(RCH_I64, 15)), iconst(RCH_I64, -16));
+        cur = rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, rch_and(B, RCH_I64, rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, rch_ptradd(B, cur, iconst(RCH_I64, 15))), iconst(RCH_I64, -16)));
       }
       st64(ap, 0, ptr_off(cur, big ? 8 : (t->size + 7) / 8 * 8));
       res = big ? rch_load(B, RCH_PTR, cur, 3) : cur;
@@ -265,8 +266,15 @@ static rch_val gen_vaarg(Node *n) {
     st64(ap, mode == VA_SYSV ? 8 : 0, ptr_off(cur, (t->size + 7) / 8 * 8));
     return cur;
   }
+  if (x87_ld(t) && va_mode() == VA_SYSV) { /* memory class: 16-byte aligned slot in the overflow area */
+    rch_val cur = ld64(ap, 8);
+    cur = rch_conv(B, RCH_OP_INTTOPTR, RCH_PTR, rch_and(B, RCH_I64, rch_conv(B, RCH_OP_PTRTOINT, RCH_I64, rch_ptradd(B, cur, iconst(RCH_I64, 15))), iconst(RCH_I64, -16)));
+    st64(ap, 8, ptr_off(cur, 16));
+    return ld_load(cur);
+  }
   a = gen_vaarg_addr(ap, t);
   if (is_aggregate(t)) return a;
+  if (t->k == TY_LDOUBLE && t->size == 16) return rch_load(B, RCH_F64, a, 3); /* targets without the x87 convention pass it as a double */
   return load_from(a, t);
 }
 

@@ -125,6 +125,7 @@ static rch_sig make_sig(Type *fty, bool *ok, size_t extra_va, const rch_type *va
   rch_type ret = ret_rtype(ft->base), ret2 = ret_rtype2(ft->base);
   (void)ok;
   cur_nextra = ret_nextra(ft->base);
+  cur_x87 = x87_ld(ft->base);
   n = abi_params(ft, pt, 250, &nf);
   if (extra_va || (ft->variadic && va_types)) {
     size_t i;
@@ -155,7 +156,7 @@ static rch_sym obj_sym(Obj *o) {
   if (o->alias_obj) return obj_sym(o->alias_obj);
   if (o->gidx < 0) {
     if (o->is_func) {
-      rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), RCH_CC_C);
+      rch_func *f = rch_func_new(M, sym_name(o), def_sig(o), x87_ld(unqual(o->ty)->base) ? RCH_CC_SYSV_X87 : RCH_CC_C);
       o->gidx = (int)rch_func_index(f);
       if (!o->is_def) rch_func_set_attrs(f, RCH_VIS_DEFAULT, RCH_LINK_EXTERN_DECL, RCH_DLL_NONE, o->is_weak ? RCH_FN_WEAKREF : 0);
       else rch_func_set_attrs(f, obj_vis(o), o->is_static ? RCH_LINK_INTERNAL : o->is_inline ? RCH_LINK_WEAK : o->is_weak ? RCH_LINK_WEAK : RCH_LINK_EXTERNAL, RCH_DLL_NONE, (o->is_noreturn ? RCH_FN_NOINLINE | RCH_FN_NORETURN : 0) | (o->asm_bytes ? RCH_FN_NAKED | RCH_FN_NOINLINE : 0));
@@ -830,6 +831,12 @@ static rch_val gen_call(Node *n) {
         if (ab.kind == 0) { evals[ne] = tmp; etys[ne++] = RCH_PTR; }
         else if (ab.kind == 2) { int q; for (q = 0; q < ab.n && ne < 240; q++) { evals[ne] = rch_load(B, RCH_I64, ptr_off(tmp, 8 * q), 3); etys[ne++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK); } }
         else { int q; for (q = 0; q < ab.n; q++) { evals[ne] = rch_load(B, ab.t[q], ptr_off(tmp, ab.off[q]), ca(ab.t[q], 8)); etys[ne++] = ab.t[q]; } }
+      } else if (x87_ld(atys[k])) {
+        rch_val tmp = temp_agg_slot(16);
+        if (stack_words(etys, (size_t)ne) & 1) { evals[ne] = iconst(RCH_I32, 0); etys[ne++] = LD_PAD; }
+        ld_store(tmp, vals[k]);
+        evals[ne] = rch_load(B, RCH_I64, tmp, 3); etys[ne++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK);
+        evals[ne] = rch_load(B, RCH_I64, ptr_off(tmp, 8), 3); etys[ne++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK);
       } else { evals[ne] = vals[k]; etys[ne++] = tys[k]; }
       if (ne > 240) { error_at(n->loc, "too many arguments"); return RCH_NOVAL; }
     }
@@ -837,6 +844,7 @@ static rch_val gen_call(Node *n) {
     {
       rch_type rty = ret_rtype(ft->base), rty2 = ret_rtype2(ft->base);
       cur_nextra = ret_nextra(ft->base);
+      cur_x87 = x87_ld(ft->base);
       if (ft->variadic || !ft->has_proto) {
         rch_sig sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)(ft->has_proto ? nfx_abi : ne));
         if (!ft->has_proto) sg = mk_sig(rty, rty2, etys, (size_t)ne, (size_t)-1);
@@ -1097,6 +1105,14 @@ static void gen_function(Obj *fo) {
     }
     for (v = fo->params; v; v = v->next_param) {
       Type *vt = unqual(v->ty);
+      if (x87_ld(vt)) {
+        rch_val tmp = temp_agg_slot(16);
+        if (pt[ai] == LD_PAD) ai++;
+        rch_store(B, RCH_I64, tmp, rch_block_arg(entry, ai++), 3);
+        rch_store(B, RCH_I64, ptr_off(tmp, 8), rch_block_arg(entry, ai++), 3);
+        store_to(rch_slotaddr(B, slot_of(v)), v->ty, ld_load(tmp));
+        continue;
+      }
       if (is_aggregate(vt)) {
         AggAbi ab = agg_abi(vt);
         rch_val dst = rch_slotaddr(B, slot_of(v));

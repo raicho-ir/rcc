@@ -93,7 +93,30 @@ static rch_type ret_rtype2(Type *t) {
 /* signature helper: two-register returns use sig_new2; nfixed == (size_t)-1 means not variadic */
 static unsigned ret_nextra(Type *t) { t = unqual(t); if (is_aggregate(t)) { AggAbi a = agg_abi(t); if (a.kind == 1 && a.n >= 2 && a.n <= 4) return (unsigned)a.n - 1; } return 0; }
 static unsigned cur_nextra;
+static bool cur_x87;
+/* long double (x86-64 System V): 16-byte memory class argument, result in st0 */
+static bool x87_ld(Type *t) { t = unqual(t); return t->k == TY_LDOUBLE && t->size == 16 && tgt.arch == ARCH_X64; }
+#define LD_PAD ((rch_type)(RCH_I32 | RCH_PARAM_STACK))
+/* number of 8-byte stack words the register-or-stack parameter list already uses */
+static int stack_words(const rch_type *l, size_t n) {
+  int ng = 0, nx = 0, ns = 0;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    bool fl = (l[i] & 0x0f) == RCH_F32 || (l[i] & 0x0f) == RCH_F64;
+    if (l[i] & RCH_PARAM_STACK) ns++;
+    else if (fl) { if (nx < 8) nx++; else ns++; }
+    else { if (ng < 6) ng++; else ns++; }
+  }
+  return ns;
+}
+static size_t ld_append_params(rch_type *out, size_t n) {
+  if (stack_words(out, n) & 1) out[n++] = LD_PAD;
+  out[n++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK);
+  out[n++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK);
+  return n;
+}
 static rch_sig mk_sig(rch_type ret, rch_type ret2, const rch_type *pt, size_t n, size_t nfixed) {
+  if (cur_x87) return rch_sig_new_x87(M, pt, n, nfixed);
   if (ret2 != RCH_VOID) return rch_sig_new2(M, ret, ret2, cur_nextra, pt, n, nfixed);
   if (nfixed != (size_t)-1) return rch_sig_new_va(M, ret, pt, n, nfixed);
   return rch_sig_new(M, ret, pt, n);
@@ -111,7 +134,8 @@ static size_t abi_params(Type *ft, rch_type *out, size_t cap, size_t *nfixed_out
       if (a.kind == 0) out[n++] = RCH_PTR;
       else if (a.kind == 2) { int i; for (i = 0; i < a.n && n < cap; i++) out[n++] = (rch_type)(RCH_I64 | RCH_PARAM_STACK); }
       else { int i; for (i = 0; i < a.n; i++) out[n++] = a.t[i]; }
-    } else out[n++] = rtype(pt);
+    } else if (x87_ld(pt)) n = ld_append_params(out, n);
+    else out[n++] = rtype(pt);
   }
   if (nfixed_out) *nfixed_out = n;
   return n;

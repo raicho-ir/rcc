@@ -153,7 +153,7 @@ static int vscan(src *r, const char *f, va_list ap) {
         v = strtod(buf, &end);
         if (end == buf) return done ? done : (c < 0 ? -1 : 0);
         { int back = n - (int)(end - buf); while (back-- > 0) { sunget(r, (unsigned char)buf[--n]); } }
-        if (!supp) { if (lm == 1 || lm == 3) *va_arg(ap, double *) = v; else *va_arg(ap, float *) = (float)v; done++; }
+        if (!supp) { if (lm == 3) *va_arg(ap, long double *) = v; else if (lm == 1) *va_arg(ap, double *) = v; else *va_arg(ap, float *) = (float)v; done++; }
         break;
       }
       case 's': {

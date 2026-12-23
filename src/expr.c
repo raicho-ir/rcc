@@ -78,6 +78,7 @@ Node *rvalue(Node *n) {
 bool is_lvalue(Node *n) {
   switch (n->k) {
     case N_VAR: case N_DEREF: case N_STR: return true;
+    case N_COMMA: return is_lvalue(n->rhs); /* compound literal */
     case N_MEMBER: return true;
     default: return false;
   }
