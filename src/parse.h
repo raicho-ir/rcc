@@ -131,6 +131,7 @@ Node *cx_neg(Node *e, Loc loc);
 Node *cx_conj(Node *e, Loc loc);
 Node *cx_cast(Node *e, Type *to);
 Obj *new_extern_func(const char *name, Type *fty);
+Obj *new_extern_data(const char *name);
 Node *cx_make(Node *re, Node *im, Loc loc);
 
 /* int128.c */

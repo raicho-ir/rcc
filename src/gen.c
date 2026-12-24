@@ -1175,6 +1175,14 @@ static void gen_asm_helper(Obj *o) {
   g = rch_global_new(M, xfmt(".Lasmcode%d", asm_gcount++), (uint64_t)o->asm_len, 1);
   rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, RCH_LINK_INTERNAL, RCH_DLL_NONE, RCH_GF_CONST);
   rch_global_set_init(M, g, o->asm_bytes, (uint64_t)o->asm_len);
+  { int i;
+    for (i = 0; i < o->n_asm_rels; i++) {
+      struct AsmRel *r = &o->asm_rels[i];
+      int kind = r->kind == 0 ? RCH_GREL_PC32 : r->kind == 1 ? RCH_GREL_CALL : r->kind == 2 ? RCH_GREL_ABS64 : r->kind == 3 ? RCH_GREL_ABS32 : r->kind == 4 ? RCH_GREL_GOTPC32 : RCH_GREL_ABS32S;
+      if (r->kind > 4) kind = RCH_GREL_ABS32S;
+      rch_global_add_reloc_kind(M, g, (uint64_t)r->off, obj_sym(r->target), r->addend, kind);
+    }
+  }
   entry = rch_block_new(f, 1, pt);
   begin_block(entry);
   rch_rawcode(B, g);

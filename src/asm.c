@@ -96,11 +96,46 @@ static const char *opname(AOp *o, char mod, char *buf) {
   return buf;
 }
 
-static bool assemble_text(const char *text, uint8_t **bytes, int *len) {
+/* assemble the template; references to symbols outside the snippet become relocations of the helper */
+static Obj *asm_target(const char *name, bool call) {
+  int i;
+  for (i = 0; i < unit.globals.n; i++) {
+    Obj *o = unit.globals.d[i];
+    if (!strcmp(o->asm_name ? o->asm_name : o->name, name)) { o->is_used = true; return o; }
+  }
+  {
+    Obj *o;
+    if (call) {
+      Param *pp = xmalloc(sizeof *pp);
+      pp->ty = ty_int; pp->name = NULL; pp->next = NULL;
+      o = new_extern_func(name, func_type(ty_void, NULL, false, false));
+      (void)pp;
+    } else o = new_extern_data(name);
+    o->is_used = true;
+    return o;
+  }
+}
+static bool assemble_text(const char *text, uint8_t **bytes, int *len, struct AsmRel **rels, int *nrels) {
   char err[256];
-  if (x86_assemble(text, bytes, len, err, sizeof err)) return true;
-  fprintf(stderr, "rcc: inline assembly: %s\n", err);
-  return false;
+  XObj xo;
+  int i;
+  *rels = NULL; *nrels = 0;
+  if (!x86_assemble_obj(text, &xo, err, sizeof err)) { fprintf(stderr, "rcc: inline assembly: %s\n", err); return false; }
+  for (i = 1; i < xo.nsecs; i++) if (xo.secs[i].len || xo.secs[i].bss) { fprintf(stderr, "rcc: inline assembly: sections other than .text are not supported\n"); return false; }
+  *bytes = xo.nsecs && xo.secs[0].data ? xo.secs[0].data : xmalloc(1);
+  *len = xo.nsecs ? (int)xo.secs[0].len : 0;
+  *rels = xmalloc((size_t)(xo.nrels ? xo.nrels : 1) * sizeof **rels); memset(*rels, 0, (size_t)(xo.nrels ? xo.nrels : 1) * sizeof **rels);
+  for (i = 0; i < xo.nrels; i++) {
+    XRel *r = &xo.rels[i];
+    struct AsmRel *d;
+    XSym *sy = &xo.syms[r->sym];
+    if (r->sec != 0) { fprintf(stderr, "rcc: inline assembly: relocation outside .text\n"); return false; }
+    if (sy->sec >= 0 && sy->bind != 1) { fprintf(stderr, "rcc: inline assembly: reference to label '%s' of the snippet\n", sy->name); return false; }
+    d = &(*rels)[(*nrels)++];
+    d->off = (int)r->off; d->kind = r->kind; d->addend = r->addend;
+    d->target = asm_target(sy->name, r->kind == 1);
+  }
+  return true;
 }
 
 static Node *lelem(Obj *blk, int i, Loc loc) {
@@ -252,13 +287,14 @@ Node *parse_asm_stmt(Loc loc) {
     EMIT("\tretq\n");
     {
       uint8_t *bytes = NULL;
-      int blen = 0;
+      int blen = 0, narels = 0;
+      struct AsmRel *arels = NULL;
       Obj *helper, *blk;
       Node *seq_head = NULL, **ap = &seq_head, *blkn;
       Param *pp;
       Type *ft;
       Node *call;
-      if (!assemble_text(t, &bytes, &blen)) {
+      if (!assemble_text(t, &bytes, &blen, &arels, &narels)) {
         error_at(loc, "cannot assemble inline assembly (built-in assembler: x86_64 AT&T syntax, integer instructions, no symbol references)");
         return new_node(N_NOP, loc);
       }
@@ -267,7 +303,7 @@ Node *parse_asm_stmt(Loc loc) {
       ft = func_type(ty_void, pp, false, true);
       helper = new_extern_func(xfmt("__rcc_asm_%d", asm_counter), ft);
       helper->is_extern = false; helper->is_static = true; helper->is_def = true; helper->is_used = true;
-      helper->asm_bytes = bytes; helper->asm_len = blen;
+      helper->asm_bytes = bytes; helper->asm_len = blen; helper->asm_rels = arels; helper->n_asm_rels = narels;
       asm_counter++;
       blk = new_lvar("<asm>", array_of(ty_long, nops ? nops : 1), loc);
       for (i = 0; i < nops; i++) {

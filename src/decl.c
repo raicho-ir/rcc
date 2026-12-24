@@ -106,6 +106,11 @@ Obj *new_extern_func(const char *name, Type *fty) {
   o->is_func = true; o->is_extern = true;
   return o;
 }
+Obj *new_extern_data(const char *name) {
+  Obj *o = new_gvar_obj(name, array_of(ty_char, 1), (Loc){0, 0, 0});
+  o->is_extern = true;
+  return o;
+}
 Obj *new_anon_gvar(Type *ty, Loc loc) {
   Obj *v = new_gvar_obj(xfmt(".L..%d", anon_counter++), ty, loc);
   v->is_static = true; v->is_def = true;

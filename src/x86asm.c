@@ -50,6 +50,7 @@ typedef struct {
   int kind;
   int reg, size;         /* register number and size in bytes */
   bool high;             /* ah, ch, dh, bh */
+  int spec;              /* 1 segment register, 2 control, 3 debug, 4 port (%dx) */
   int64_t imm;
   int base, index, scale; /* -1 = none */
   int64_t disp;
@@ -142,6 +143,7 @@ static char *trim(char *s) {
   return s;
 }
 
+static void add_fix(Asm *a, size_t pos, const char *name, int dir, int64_t add);
 static bool is_numlabel_ref(const char *s, int *dir) {
   size_t l = strlen(s);
   size_t i;
@@ -241,7 +243,15 @@ static bool parse_opd(Asm *a, char *s, Opd *o) {
     o->kind = O_IMM;
     return true;
   }
+  if (!strcmp(s, "(%dx)")) { o->kind = O_REG; o->reg = 2; o->size = 2; o->spec = 4; return true; }
   if (*s == '%' && !strchr(s, '(') && !strchr(s, ':')) {
+    static const char *const SEG[] = {"es", "cs", "ss", "ds", "fs", "gs", NULL};
+    int si;
+    o->spec = 0;
+    for (si = 0; SEG[si]; si++) if (!strcmp(s + 1, SEG[si])) { o->kind = O_REG; o->reg = si; o->size = 2; o->spec = 1; return true; }
+    if ((s[1] == 'c' || s[1] == 'd') && s[2] == 'r' && isdigit((unsigned char)s[3]) && strlen(s) <= 5) {
+      o->kind = O_REG; o->reg = atoi(s + 3); o->size = 8; o->spec = s[1] == 'c' ? 2 : 3; return true;
+    }
     if (!parse_reg(s + 1, &o->reg, &o->size, &o->high)) { fail(a, "unsupported register '%s'", s); return false; }
     o->kind = O_REG;
     return true;
@@ -260,6 +270,11 @@ static bool parse_opd(Asm *a, char *s, Opd *o) {
     *dend = 0;
     if (*ds) {
       Ex e;
+      int ndir;
+      if (p && is_numlabel_ref(ds, &ndir)) { /* 1f(%rip): reference to a local numeric label */
+        o->label = strdup(ds); o->label[strlen(ds) - 1] = 0; o->ldir = ndir; o->disp = 0;
+        goto after_disp;
+      }
       if (isdigit((unsigned char)*ds) || *ds == '-' || *ds == '+' || *ds == '(' || *ds == '~') {
         e.p = ds; e.bad = false;
         o->disp = ex_or(&e);
@@ -346,6 +361,7 @@ static void emit_rm(Asm *a, int opsz, const uint8_t *opc, int nopc, int regf, bo
   if (rm->kind == O_REG) { bput(b, 0xc0 | ((regf & 7) << 3) | (rm->reg & 7)); return; }
   if (rm->rip) {
     bput(b, ((regf & 7) << 3) | 5);
+    if (rm->label) { add_fix(a, b->n, rm->label, rm->ldir, rm->disp); bint(b, 0, 4); return; }
     if (rm->sym) {
       int kind = rm->mod == M_GOTPCREL ? RK_GOTPC32 : rm->mod == M_TLSGD ? RK_TLS_GD : rm->mod == M_TLSLD ? RK_TLS_LD : rm->mod == M_GOTTPOFF ? RK_TLS_IE : RK_PC32;
       add_rel(a, b->n, rm->sym, kind, rm->disp, true);
@@ -449,6 +465,115 @@ static bool known_base(const char *m) {
   return false;
 }
 
+static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx);
+
+/* system, segment, control-register and port instructions */
+static bool do_sys(Asm *a, const char *mn, Opd *ops, int n)
+{
+  Buf *b = a->cb;
+  uint8_t opc[3];
+  static const struct { const char *n; int nb; uint8_t b[4]; } fixed[] = {
+    {"swapgs",3,{0x0f,0x01,0xf8}},{"sysretq",3,{0x48,0x0f,0x07}},{"sysretl",2,{0x0f,0x07}},{"sysret",2,{0x0f,0x07}},{"rdmsr",2,{0x0f,0x32}},{"wrmsr",2,{0x0f,0x30}},
+    {"rdpmc",2,{0x0f,0x33}},{"xsetbv",3,{0x0f,0x01,0xd1}},{"lretq",2,{0x48,0xcb}},{"lret",1,{0xcb}},{"lretl",1,{0xcb}},{"iret",1,{0xcf}},{"iretl",1,{0xcf}},
+    {"iretw",2,{0x66,0xcf}},{"pushf",1,{0x9c}},{"pushfq",1,{0x9c}},{"popf",1,{0x9d}},{"popfq",1,{0x9d}},{"lahf",1,{0x9f}},{"sahf",1,{0x9e}},
+    {"cwtl",1,{0x98}},{"cltd",1,{0x99}},{"cwtd",2,{0x66,0x99}},{"cbtw",2,{0x66,0x98}},{"fninit",2,{0xdb,0xe3}},{"fnclex",2,{0xdb,0xe2}},
+    {"insb",1,{0x6c}},{"insl",1,{0x6d}},{"outsb",1,{0x6e}},{"outsl",1,{0x6f}},{"insw",2,{0x66,0x6d}},{"outsw",2,{0x66,0x6f}},{"ud1",2,{0x0f,0xb9}},
+    {"rdpid",0,{0}},{"serialize",3,{0x0f,0x01,0xe8}},{"xtest",3,{0x0f,0x01,0xd6}},{"stac",3,{0x0f,0x01,0xcb}},{"clac",3,{0x0f,0x01,0xca}},{"lock",0,{0}},
+    {"vmcall",3,{0x0f,0x01,0xc1}},{"vmlaunch",3,{0x0f,0x01,0xc2}},{"vmresume",3,{0x0f,0x01,0xc3}},{"vmxoff",3,{0x0f,0x01,0xc4}},{"tpause",0,{0}},
+    {"fnop",2,{0xd9,0xd0}},{"fchs",2,{0xd9,0xe0}},{"fabs",2,{0xd9,0xe1}},{"fld1",2,{0xd9,0xe8}},{"fldz",2,{0xd9,0xee}},
+    {NULL,0,{0}}};
+  /* group 0F 01 / 0F 00 / 0F AE / 0F C7 with a memory or register operand and an opcode extension */
+  static const struct { const char *n; uint8_t o1, o2; int nb, ext; bool memonly; int sz; } grp[] = {
+    {"lgdt",0x0f,0x01,2,2,true,0},{"lgdtq",0x0f,0x01,2,2,true,0},{"lidt",0x0f,0x01,2,3,true,0},{"lidtq",0x0f,0x01,2,3,true,0},
+    {"sgdt",0x0f,0x01,2,0,true,0},{"sidt",0x0f,0x01,2,1,true,0},{"lmsw",0x0f,0x01,2,6,false,2},{"smsw",0x0f,0x01,2,4,false,2},{"invlpg",0x0f,0x01,2,7,true,0},
+    {"lldt",0x0f,0x00,2,2,false,2},{"ltr",0x0f,0x00,2,3,false,2},{"sldt",0x0f,0x00,2,0,false,2},{"str",0x0f,0x00,2,1,false,2},
+    {"verr",0x0f,0x00,2,4,false,2},{"verw",0x0f,0x00,2,5,false,2},
+    {"fxsave",0x0f,0xae,2,0,true,0},{"fxrstor",0x0f,0xae,2,1,true,0},{"ldmxcsr",0x0f,0xae,2,2,true,0},{"stmxcsr",0x0f,0xae,2,3,true,0},
+    {"xsave",0x0f,0xae,2,4,true,0},{"xrstor",0x0f,0xae,2,5,true,0},{"xsaveopt",0x0f,0xae,2,6,true,0},
+    {"fxsave64",0x0f,0xae,2,0,true,8},{"fxrstor64",0x0f,0xae,2,1,true,8},{"xsave64",0x0f,0xae,2,4,true,8},{"xrstor64",0x0f,0xae,2,5,true,8},
+    {"xsavec",0x0f,0xc7,2,4,true,0},{"xsaves",0x0f,0xc7,2,5,true,0},{"xsavec64",0x0f,0xc7,2,4,true,8},
+    {"fldcw",0xd9,0,1,5,true,0},{"fnstcw",0xd9,0,1,7,true,0},{"fnstsw",0xdd,0,1,7,true,0},
+    {NULL,0,0,0,0,false,0}};
+  int i, k;
+  for (i = 0; fixed[i].n; i++) if (!strcmp(mn, fixed[i].n) && fixed[i].nb && n == 0) {
+    for (k = 0; k < fixed[i].nb; k++) bput(b, fixed[i].b[k]);
+    return true;
+  }
+  if (!strcmp(mn, "lret") && n == 1 && ops[0].kind == O_IMM) { bput(b, 0xca); bint(b, ops[0].imm, 2); return true; }
+  for (i = 0; grp[i].n; i++) if (!strcmp(mn, grp[i].n) && n == 1) {
+    if (grp[i].memonly && ops[0].kind == O_REG) { fail(a, "'%s' needs a memory operand", mn); return true; }
+    opc[0] = grp[i].o1; opc[1] = grp[i].o2;
+    emit_rm(a, grp[i].sz == 8 ? 8 : 4, opc, grp[i].nb, grp[i].ext, false, false, &ops[0], 0, false);
+    return true;
+  }
+  /* rdfsbase & co: F3 REX.W 0F AE /0../3 */
+  { static const char *const fs[] = {"rdfsbase", "rdgsbase", "wrfsbase", "wrgsbase", NULL};
+    for (i = 0; fs[i]; i++) if (!strcmp(mn, fs[i]) && n == 1 && ops[0].kind == O_REG) {
+      opc[0] = 0x0f; opc[1] = 0xae;
+      emit_rm(a, ops[0].size == 8 ? 8 : 4, opc, 2, i, false, false, &ops[0], 0xf3, false);
+      return true;
+    }
+  }
+  if ((!strcmp(mn, "rdrand") || !strcmp(mn, "rdseed")) && n == 1 && ops[0].kind == O_REG) {
+    opc[0] = 0x0f; opc[1] = 0xc7;
+    emit_rm(a, ops[0].size, opc, 2, mn[2] == 'r' ? 6 : 7, false, false, &ops[0], 0, false);
+    return true;
+  }
+  /* mov with segment / control / debug registers */
+  if ((!strcmp(mn, "mov") || !strcmp(mn, "movl") || !strcmp(mn, "movw") || !strcmp(mn, "movq")) && n == 2 && (ops[0].spec == 1 || ops[1].spec == 1 || ops[0].spec == 2 || ops[1].spec == 2 || ops[0].spec == 3 || ops[1].spec == 3)) {
+    if (ops[0].spec == 1 && ops[1].spec == 0) { /* mov %sreg, r/m */
+      opc[0] = 0x8c;
+      emit_rm(a, ops[1].kind == O_REG ? (ops[1].size == 8 ? 8 : ops[1].size == 2 ? 2 : 4) : 4, opc, 1, ops[0].reg, false, false, &ops[1], 0, false);
+      return true;
+    }
+    if (ops[1].spec == 1 && ops[0].spec == 0) { /* mov r/m, %sreg */
+      Opd src = ops[0];
+      if (src.kind == O_REG) src.size = 4;
+      opc[0] = 0x8e;
+      emit_rm(a, 4, opc, 1, ops[1].reg, false, false, &src, 0, false);
+      return true;
+    }
+    if (ops[0].spec >= 2 && ops[0].spec <= 3 && ops[1].spec == 0 && ops[1].kind == O_REG) { /* mov %crN, r64 */
+      opc[0] = 0x0f; opc[1] = ops[0].spec == 2 ? 0x20 : 0x21;
+      emit_rm(a, 4, opc, 2, ops[0].reg, true, false, &ops[1], 0, false);
+      return true;
+    }
+    if (ops[1].spec >= 2 && ops[1].spec <= 3 && ops[0].spec == 0 && ops[0].kind == O_REG) { /* mov r64, %crN */
+      opc[0] = 0x0f; opc[1] = ops[1].spec == 2 ? 0x22 : 0x23;
+      emit_rm(a, 4, opc, 2, ops[1].reg, true, false, &ops[0], 0, false);
+      return true;
+    }
+    fail(a, "bad operands for '%s'", mn);
+    return true;
+  }
+  if ((!strcmp(mn, "push") || !strcmp(mn, "pushq") || !strcmp(mn, "pop") || !strcmp(mn, "popq")) && n == 1 && ops[0].spec == 1 && ops[0].reg >= 4) {
+    bool push = mn[1] == 'u';
+    bput(b, 0x0f); bput(b, (ops[0].reg == 4 ? 0xa0 : 0xa8) + (push ? 0 : 1));
+    return true;
+  }
+  /* port I/O */
+  {
+    char base[8];
+    int sz = 0;
+    size_t l = strlen(mn);
+    bool in = !strncmp(mn, "in", 2) && (l == 2 || (l == 3 && strchr("bwl", mn[2])));
+    bool out = !strncmp(mn, "out", 3) && (l == 3 || (l == 4 && strchr("bwl", mn[3])));
+    (void)base;
+    if ((in || out) && n == 2) {
+      Opd *r = in ? &ops[1] : &ops[0], *p = in ? &ops[0] : &ops[1];
+      bool dx = p->kind == O_REG && p->spec == 4 ? true : (p->kind == O_REG && p->reg == 2 && p->size == 2);
+      if (r->kind != O_REG) { fail(a, "bad operands for '%s'", mn); return true; }
+      sz = r->size;
+      if (sz == 2) bput(b, 0x66);
+      if (dx) bput(b, (sz == 1 ? 0xec : 0xed) + (out ? 2 : 0));
+      else if (p->kind == O_IMM) { bput(b, (sz == 1 ? 0xe4 : 0xe5) + (out ? 2 : 0)); bput(b, (int)p->imm); }
+      else { fail(a, "bad port operand for '%s'", mn); return true; }
+      return true;
+    }
+  }
+  return false;
+}
+
 static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx)
 {
   Buf *b = a->cb;
@@ -458,6 +583,7 @@ static void do_insn(Asm *a, char *mn, Opd *ops, int n, int pfx)
   int i, k;
   uint8_t opc[3];
   if (pfx == 0xf0 && 0) {}
+  if (do_sys(a, mn, ops, n)) return;
   /* simple, operand-less instructions */
   for (i = 0; SIMPLE[i].n; i++) if (!strcmp(mn, SIMPLE[i].n)) {
     if (pfx) bput(b, pfx);
@@ -1125,12 +1251,172 @@ static void process_line(Asm *a, char *line, const char **rest_lines_unused) {
   do_line(a, c);
 }
 
+
+/* .macro / .endm */
+typedef struct { char *name; int nargs; char *argn[16]; char *argdef[16]; char *body; } Macro;
+static Macro macros[128];
+static int nmacros;
+static int macro_counter;
+static Macro *find_macro(const char *w, size_t l) {
+  int i;
+  for (i = 0; i < nmacros; i++) if (strlen(macros[i].name) == l && !strncmp(macros[i].name, w, l)) return &macros[i];
+  return NULL;
+}
+static char *macro_expand(Macro *m, char **args, int nargs_given) {
+  size_t cap = strlen(m->body) * 2 + 256, n = 0;
+  char *out = malloc(cap), *p;
+  char num[16];
+  (void)nargs_given;
+  snprintf(num, sizeof num, "%d", macro_counter++);
+  for (p = m->body; *p; ) {
+    if (*p == '\\') {
+      int i, hit = -1;
+      size_t l = 0;
+      const char *rep = NULL;
+      if (p[1] == '@') { rep = num; l = 2; }
+      else if (p[1] == '(' && p[2] == ')') { rep = ""; l = 3; }
+      else {
+        for (i = 0; i < m->nargs; i++) {
+          size_t nl = strlen(m->argn[i]);
+          if (!strncmp(p + 1, m->argn[i], nl) && !isalnum((unsigned char)p[1 + nl]) && p[1 + nl] != '_' && (hit < 0 || nl > strlen(m->argn[hit]))) hit = i;
+        }
+        if (hit >= 0) { rep = args[hit] ? args[hit] : ""; l = 1 + strlen(m->argn[hit]); }
+      }
+      if (rep) {
+        size_t rl = strlen(rep);
+        if (n + rl + 2 > cap) { cap = (n + rl + 2) * 2; out = realloc(out, cap); }
+        memcpy(out + n, rep, rl); n += rl; p += l;
+        if (*p == '\\' && p[1] == '(' && p[2] == ')') p += 3; /* \arg\() glue */
+        continue;
+      }
+    }
+    if (n + 2 > cap) { cap *= 2; out = realloc(out, cap); }
+    out[n++] = *p++;
+  }
+  out[n] = 0;
+  return out;
+}
+/* try to handle `line` as a macro definition start (consumes following lines) or invocation */
+static bool macro_line(Asm *a, char *line, char **save)
+{
+  char *t = trim(line);
+  size_t wl = 0;
+  if (!strncmp(t, ".macro", 6) && isspace((unsigned char)t[6])) {
+    Macro *m;
+    char *hdr = trim(t + 6), *tok;
+    size_t cap = 256, n = 0;
+    char *body = malloc(cap);
+    int depth = 1;
+    if (nmacros >= 128) { fail(a, "too many macros", NULL); free(body); return true; }
+    m = &macros[nmacros];
+    memset(m, 0, sizeof *m);
+    for (tok = hdr; *tok && !isspace((unsigned char)*tok) && *tok != ','; tok++) ;
+    m->name = strndup(hdr, (size_t)(tok - hdr));
+    hdr = tok;
+    while (*hdr) {
+      char *e, *eq;
+      while (*hdr == ' ' || *hdr == '\t' || *hdr == ',') hdr++;
+      if (!*hdr) break;
+      for (e = hdr; *e && *e != ',' && !isspace((unsigned char)*e); e++) ;
+      eq = memchr(hdr, '=', (size_t)(e - hdr));
+      if (m->nargs < 16) {
+        m->argn[m->nargs] = strndup(hdr, (size_t)((eq ? eq : e) - hdr));
+        m->argdef[m->nargs] = eq ? strndup(eq + 1, (size_t)(e - eq - 1)) : NULL;
+        { char *col = strchr(m->argn[m->nargs], ':'); if (col) *col = 0; }
+        m->nargs++;
+      }
+      hdr = e;
+    }
+    body[0] = 0;
+    while (*save && depth) {
+      char *l2 = *save, *nl2 = strchr(*save, '\n'), *tt;
+      if (nl2) { *nl2 = 0; *save = nl2 + 1; } else *save = NULL;
+      tt = trim(l2);
+      if (!strncmp(tt, ".macro", 6) && isspace((unsigned char)tt[6])) depth++;
+      else if (!strcmp(tt, ".endm")) { if (--depth == 0) break; }
+      { size_t l = strlen(l2); if (n + l + 2 > cap) { cap = (n + l + 2) * 2; body = realloc(body, cap); } memcpy(body + n, l2, l); n += l; body[n++] = '\n'; body[n] = 0; }
+    }
+    m->body = body;
+    nmacros++;
+    return true;
+  }
+  while (t[wl] && !isspace((unsigned char)t[wl]) && t[wl] != ':' && t[wl] != ';') wl++;
+  if (wl && nmacros) {
+    Macro *m = find_macro(t, wl);
+    if (m) {
+      char *args[16] = {0}, *rest = trim(t + wl), *copy, *p, *exp;
+      int na = 0, i;
+      copy = strdup(rest);
+      for (p = copy; *p && na < 16; ) {
+        char *e, *eq;
+        bool q = false;
+        while (*p == ' ' || *p == '\t') p++;
+        for (e = p; *e && (q || (*e != ',' && !(isspace((unsigned char)*e) && 0))); e++) if (*e == '"') q = !q;
+        { char sv = *e; *e = 0; eq = NULL;
+          for (i = 0; i < m->nargs; i++) { size_t nl = strlen(m->argn[i]); if (!strncmp(p, m->argn[i], nl) && p[nl] == '=') { eq = p + nl + 1; args[i] = trim(eq); break; } }
+          if (!eq) { while (na < 16 && args[na]) na++; if (na < 16) args[na++] = trim(p); }
+          if (!sv) break; p = e + 1; }
+      }
+      for (i = 0; i < m->nargs; i++) if (!args[i] || !*args[i]) args[i] = m->argdef[i];
+      exp = macro_expand(m, args, na);
+      process_text(a, exp);
+      free(exp); free(copy);
+      return true;
+    }
+  }
+  return false;
+}
+
 static void process_text(Asm *a, const char *text) {
   char *copy = strdup(text), *line, *save = NULL;
   for (line = copy; line && !a->failed; line = save) {
     char *nl = strchr(line, '\n');
     char *c, *out;
     if (nl) { *nl = 0; save = nl + 1; } else save = NULL;
+    if (!skipping() && macro_line(a, line, &save)) continue;
+    /* .irp sym,v1,v2,... / .irpc sym,string ... .endr */
+    if ((!strncmp(trim(line), ".irp ", 5) || !strncmp(trim(line), ".irpc ", 6)) && !skipping()) {
+      char *hdr = trim(line), *vals, *var, *cp;
+      bool chars = hdr[4] == 'c';
+      size_t cap = 256, n = 0;
+      char *body = malloc(cap);
+      int depth = 1;
+      Macro tmp;
+      hdr += chars ? 6 : 5;
+      hdr = trim(hdr);
+      cp = strdup(hdr);
+      vals = strchr(cp, ',');
+      if (vals) *vals++ = 0;
+      var = trim(cp);
+      body[0] = 0;
+      while (save && depth) {
+        char *l2 = save, *nl2 = strchr(save, '\n'), *t;
+        if (nl2) { *nl2 = 0; save = nl2 + 1; } else save = NULL;
+        t = trim(l2);
+        if (!strncmp(t, ".rept", 5) || !strncmp(t, ".irp", 4)) depth++;
+        else if (!strcmp(t, ".endr")) { if (--depth == 0) break; }
+        { size_t l = strlen(l2); if (n + l + 2 > cap) { cap = (n + l + 2) * 2; body = realloc(body, cap); } memcpy(body + n, l2, l); n += l; body[n++] = '\n'; body[n] = 0; }
+      }
+      memset(&tmp, 0, sizeof tmp);
+      tmp.name = "irp"; tmp.nargs = 1; tmp.argn[0] = var; tmp.body = body;
+      if (vals) {
+        char *p2 = trim(vals);
+        if (chars) {
+          for (; *p2 && !a->failed; p2++) { char one[2] = {*p2, 0}; char *av[1] = {one}; char *ex = macro_expand(&tmp, av, 1); process_text(a, ex); free(ex); }
+        } else {
+          while (!a->failed) {
+            char *e = strchr(p2, ','), *av[1];
+            if (e) *e = 0;
+            av[0] = trim(p2);
+            { char *ex = macro_expand(&tmp, av, 1); process_text(a, ex); free(ex); }
+            if (!e) break;
+            p2 = e + 1;
+          }
+        }
+      }
+      free(cp); free(body);
+      continue;
+    }
     /* .rept N ... .endr */
     if (!strncmp(trim(line), ".rept", 5) && (isspace((unsigned char)trim(line)[5]))) {
       Ex e; int64_t cnt, i;
@@ -1144,7 +1430,7 @@ static void process_text(Asm *a, const char *text) {
         char *t;
         if (nl2) { *nl2 = 0; save = nl2 + 1; } else save = NULL;
         t = trim(l2);
-        if (!strncmp(t, ".rept", 5)) depth++;
+        if (!strncmp(t, ".rept", 5) || !strncmp(t, ".irp", 4)) depth++;
         else if (!strcmp(t, ".endr")) { if (--depth == 0) break; }
         { size_t l = strlen(l2); if (n + l + 2 > cap) { cap = (n + l + 2) * 2; body = realloc(body, cap); } memcpy(body + n, l2, l); n += l; body[n++] = '\n'; body[n] = 0; }
       }

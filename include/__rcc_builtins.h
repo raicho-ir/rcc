@@ -132,7 +132,7 @@ float __builtin_nextafterf(float, float) __asm__("nextafterf");
 double __builtin_nextafterl(double, double) __asm__("nextafter");
 static inline int __builtin_signbit(double x) { union { double d; unsigned long long u; } v; v.d = x; return (int)(v.u >> 63); }
 static inline int __builtin_signbitf(float x) { union { float d; unsigned u; } v; v.d = x; return (int)(v.u >> 31); }
-static inline int __builtin_signbitl(double x) { return __builtin_signbit(x); }
+static inline int __builtin_signbitl(double x) { union { double d; unsigned long long u; } v; v.d = x; return (int)(v.u >> 63); }
 static inline int __builtin_isfinite(double x) { union { double d; unsigned long long u; } v; v.d = x; return ((v.u >> 52) & 0x7ff) != 0x7ff; }
 static inline int __builtin_isnormal(double x) { union { double d; unsigned long long u; } v; v.d = x; unsigned e = (unsigned)((v.u >> 52) & 0x7ff); return e != 0 && e != 0x7ff; }
 static inline int __builtin_isgreater(double a, double b) { return a > b; }

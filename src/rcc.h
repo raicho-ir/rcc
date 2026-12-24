@@ -230,6 +230,8 @@ struct Obj {
   int user_align;
   uint8_t *asm_bytes;     /* inline-asm helper: machine code of its body */
   int asm_len;
+  struct AsmRel { int off, kind; Obj *target; long long addend; } *asm_rels;  /* symbol references inside the body */
+  int n_asm_rels;
   const char *alias_target;
   Obj *alias_obj;
   bool special_done;

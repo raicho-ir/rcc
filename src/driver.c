@@ -307,6 +307,11 @@ static int assemble_builtin(const char *src, const char *objpath) {
     int s = rch_obj_section(o, xo.secs[i].name, xo.secs[i].kind, xo.secs[i].flags, xo.secs[i].align);
     rch_obj_section_data(o, s, xo.secs[i].data, xo.secs[i].len, xo.secs[i].bss);
   }
+  if (tgt.os == OS_LINUX) { /* no executable stack requested */
+    bool have = false;
+    for (i = 0; i < xo.nsecs; i++) if (!strcmp(xo.secs[i].name, ".note.GNU-stack")) have = true;
+    if (!have) { int s2 = rch_obj_section(o, ".note.GNU-stack", 7, 0, 1); rch_obj_section_data(o, s2, NULL, 0, 0); }
+  }
   symmap = xmalloc(sizeof(int) * ((size_t)xo.nsyms + 1));
   /* locals first (ELF requires them before the globals) */
   { int pass, k = 0;
@@ -563,6 +568,8 @@ static int rcc_main_impl(int argc, char **argv) {
       VPUSH(ldflags, a);
       continue;
     }
+    if ((!strcmp(a, "--entry") || !strcmp(a, "-e")) && i + 1 < argc) { VPUSH(ldflags, xfmt("-Wl,-e,%s", argv[++i])); continue; }
+    if (!strncmp(a, "--entry=", 8)) { VPUSH(ldflags, xfmt("-Wl,-e,%s", a + 8)); continue; }
     if (!strcmp(a, "-Xlinker") || !strcmp(a, "-z") || !strcmp(a, "-T") || !strcmp(a, "-u") || !strcmp(a, "-framework") || !strcmp(a, "-rpath") || !strcmp(a, "-arch")) {
       VPUSH(ldflags, a);
       if (i + 1 < argc) VPUSH(ldflags, argv[++i]);

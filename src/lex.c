@@ -21,7 +21,7 @@ Tok *lex_buffer(const char *src0, size_t len, int file) {
   size_t i, n = 0;
   int line = 1;
   Tok head, *cur = &head;
-  bool bol = true, sp = false;
+  bool bol = true, sp = false, dirline = false;
   size_t colstart = 0;
   head.next = NULL;
   /* phase 2: splice */
@@ -53,7 +53,22 @@ Tok *lex_buffer(const char *src0, size_t len, int file) {
     char c = src[i];
     Tok *t;
     size_t st = i;
-    if (c == '\n') { bol = true; sp = false; i++; colstart = i; continue; }
+    if (c == '\n') { bol = true; sp = false; dirline = false; i++; colstart = i; continue; }
+    if (lex_asm_mode && c == '#') {
+      /* assembler source: '#' starts a comment unless it begins a preprocessor directive */
+      if (bol) {
+        size_t j = i + 1;
+        static const char *const dirs[] = {"define", "include", "if", "ifdef", "ifndef", "else", "elif", "endif", "undef", "error", "warning", "pragma", "line", "include_next", NULL};
+        int d, isdir = (src[j] == '\n' || src[j] == 0);
+        while (src[j] == ' ' || src[j] == '\t') j++;
+        if (src[j] == '\n') isdir = 1;
+        for (d = 0; dirs[d] && !isdir; d++) {
+          size_t l = strlen(dirs[d]);
+          if (!strncmp(src + j, dirs[d], l) && !isalnum((unsigned char)src[j + l]) && src[j + l] != '_') isdir = 1;
+        }
+        if (isdir) dirline = true; else { while (src[i] && src[i] != '\n') i++; continue; }
+      } else if (!dirline) { while (src[i] && src[i] != '\n') i++; continue; }
+    }
     if (c == ' ' || c == '\t' || c == '\f' || c == '\v') { sp = true; i++; continue; }
     if (c == '/' && src[i + 1] == '/') { while (src[i] && src[i] != '\n') i++; sp = true; continue; }
     if (c == '/' && src[i + 1] == '*') {
