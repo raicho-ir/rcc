@@ -1,13 +1,46 @@
 /* util.c - allocation, vectors and diagnostics */
 #include "rcc.h"
 
+/* Arena allocator: nothing allocated through x* is ever freed individually
+ * (a compiler run is short-lived), so carve small blocks out of big chunks.
+ * This removes the per-block malloc header and the calloc zeroing cost. */
+#define ARENA_CHUNK (1u << 20)
+#define ARENA_BIG (64u << 10)
+static char *ar_cur, *ar_end, *ar_last;
+static size_t ar_lastsz;
+
 void *xmalloc(size_t n) {
-  void *p = calloc(1, n ? n : 1);
-  if (!p) { fprintf(stderr, "rcc: out of memory\n"); exit(1); }
+  void *p;
+  if (!n) n = 1;
+  n = (n + 7) & ~(size_t)7;
+  if (n >= ARENA_BIG) {
+    p = calloc(1, n);
+    if (!p) { fprintf(stderr, "rcc: out of memory\n"); exit(1); }
+    return p;
+  }
+  if ((size_t)(ar_end - ar_cur) < n) {
+    ar_cur = calloc(1, ARENA_CHUNK);
+    if (!ar_cur) { fprintf(stderr, "rcc: out of memory\n"); exit(1); }
+    ar_end = ar_cur + ARENA_CHUNK;
+  }
+  p = ar_cur;
+  ar_cur += n;
+  ar_last = p;
+  ar_lastsz = n;
   return p;
 }
 void *xrealloc(void *p, size_t old, size_t n) {
-  void *q = xmalloc(n);
+  void *q;
+  if (p && (char *)p == ar_last && n > old) {      /* grow the newest block in place */
+    size_t nn = (n + 7) & ~(size_t)7;
+    if (nn <= ar_lastsz) return p;
+    if ((size_t)(ar_end - (char *)p) >= nn) {
+      ar_cur = (char *)p + nn;
+      ar_lastsz = nn;
+      return p;
+    }
+  }
+  q = xmalloc(n);
   if (p) memcpy(q, p, old < n ? old : n);
   return q;
 }
@@ -34,8 +67,7 @@ char *xfmt(const char *fmt, ...) {
 void vec_push(Vec *v, void *x) {
   if (v->n == v->cap) {
     int nc = v->cap ? v->cap * 2 : 8;
-    void **nd = xmalloc((size_t)nc * sizeof(void *));
-    if (v->n) memcpy(nd, v->d, (size_t)v->n * sizeof(void *));
+    void **nd = xrealloc(v->d, (size_t)v->n * sizeof(void *), (size_t)nc * sizeof(void *));
     v->d = nd;
     v->cap = nc;
   }
