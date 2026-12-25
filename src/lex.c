@@ -17,7 +17,8 @@ static const struct { const char *s; int p; } puncts[] = {
 /* Remove backslash-newline splices; keep a table so line numbers stay right. */
 Tok *lex_buffer(const char *src0, size_t len, int file) {
   char *src = xmalloc(len + 2);
-  int *lines = xmalloc((len + 2) * sizeof(int));
+  int *lines = malloc((len + 2) * sizeof(int));
+  if (!lines) fatal("out of memory");
   size_t i, n = 0;
   int line = 1;
   Tok head, *cur = &head;
@@ -144,5 +145,6 @@ Tok *lex_buffer(const char *src0, size_t len, int file) {
     e->bol = true;
     cur->next = e;
   }
+  free(lines);
   return head.next;
 }

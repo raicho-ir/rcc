@@ -57,16 +57,16 @@ enum {
 typedef struct Hide Hide;
 typedef struct Tok Tok;
 struct Tok {
-  int k;                 /* T_* */
-  int p;                 /* punctuator code */
   const char *s;         /* spelling (ids, numbers, strings incl. quotes) */
-  int len;
-  Loc loc;
-  bool bol, sp;          /* first on line / preceded by white space */
   Hide *hide;            /* macros this token must not expand again */
   Tok *next;
-  int enc;               /* string/char prefix: 0 none, 'L', 'u' (u16), 'U' (u32), '8' (u8) */
-  int kw;                /* keyword id for T_KW */
+  Loc loc;
+  int len;
+  unsigned char k;       /* T_* */
+  bool bol, sp;          /* first on line / preceded by white space */
+  unsigned char enc;     /* string/char prefix: 0 none, 'L', 'u' (u16), 'U' (u32), '8' (u8) */
+  unsigned short p;      /* punctuator code */
+  unsigned short kw;     /* keyword id for T_KW */
   int pack;              /* #pragma pack value in effect (0 = default) */
 };
 
