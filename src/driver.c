@@ -746,7 +746,7 @@ static int rcc_main_impl(int argc, char **argv) {
       rch_target *t = rch_target_get(tgt.name);
       rch_obj *obj = NULL;
       rch_diag_list *dl = NULL;
-      unsigned copts = RCH_OPT_PIC;
+      unsigned copts = RCH_OPT_PIC | RCH_OPT_CONSUME;
       rch_status st;
       if (!t || !p) fatal("raicho does not support target '%s'", tgt.name);
       if (kernel) copts |= RCH_OPT_KERNEL;
